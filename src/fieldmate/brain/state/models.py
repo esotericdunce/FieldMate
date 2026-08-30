@@ -497,6 +497,14 @@ class DiagnosticState:
 
     case_status: str = "open"
 
+    # Clarification flow state.
+    # When the retrieval confidence gate triggers, these fields
+    # track that we asked a clarification question and what
+    # context to use when the user responds.
+    awaiting_clarification: bool = False
+    pending_clarification_context: str | None = None
+    clarification_asked_at: datetime | None = None
+
     updated_at: datetime = field(
         default_factory=utc_now
     )
@@ -527,6 +535,12 @@ class DiagnosticState:
         self.case_status = (
             self._normalize_case_status(
                 self.case_status
+            )
+        )
+
+        self.pending_clarification_context = (
+            self._normalize_optional_text(
+                self.pending_clarification_context
             )
         )
 

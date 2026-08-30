@@ -14,6 +14,7 @@ dependencies = [
     "livekit-api>=1.2.0",
     "livekit-plugins-deepgram>=1.6.9",
     "livekit-plugins-rime>=1.6.9",
+    "openai>=1.100.0",
     "pypdf>=6.15.0",
     "python-dotenv>=1.2.2",
     "python-multipart>=0.0.32",
@@ -35,6 +36,7 @@ testpaths = ["tests"]
 
 [dependency-groups]
 dev = [
+    "fastembed>=0.5.1",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
 ]

@@ -330,14 +330,24 @@ def context_from_evidence(
             evidence[:max_memories]
         )
 
+    # "procedural" is the MemoryType enum value; "procedure" is
+    # accepted as a legacy alias so both spellings land correctly.
     return DiagnosticContext(
         evidence=selected,
         supporting=tuple(e for e in selected if e.relation == "supporting"),
         contradicting=tuple(e for e in selected if e.relation == "contradicting"),
         neutral=tuple(e for e in selected if e.relation == "neutral"),
-        procedures=tuple(e for e in selected if e.memory_type == "procedure"),
+        procedures=tuple(
+            e for e in selected
+            if e.memory_type in ("procedure", "procedural")
+        ),
         past_cases=tuple(e for e in selected if e.memory_type in ("case", "episodic")),
         resolutions=tuple(e for e in selected if e.memory_type == "resolution"),
+        query=query,
+        retrieval_mode=retrieval_mode,
+        total_tokens_approx=total_tokens_approx,
+        prefetched=prefetched,
+        timed_out=timed_out,
     )
 
 

@@ -1,8 +1,9 @@
 import subprocess
 import sys
 import os
-import uvicorn
 import asyncio
+import uvicorn
+from collections import OrderedDict
 from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, UploadFile, File, Form
@@ -17,16 +18,65 @@ load_dotenv()
 
 app = FastAPI(title="FieldMate Diagnostic Backend")
 
+# CORS: the HUD does not use credentialed requests, so keep the
+# policy simple and spec-valid. Restrict origins via
+# FIELDMATE_CORS_ORIGINS (comma-separated) when deploying.
+_cors_origins = [
+    origin.strip()
+    for origin in os.getenv("FIELDMATE_CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+] or ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Active session Brain registry for multimodal inspections
-active_runtimes: dict[str, Any] = {}
+# Active session Brain registry for multimodal inspections.
+# Bounded: least-recently-created runtimes are closed and evicted.
+active_runtimes: "OrderedDict[str, Any]" = OrderedDict()
+_runtimes_lock = asyncio.Lock()
+MAX_ACTIVE_RUNTIMES = int(
+    os.getenv("FIELDMATE_MAX_SESSION_RUNTIMES", "32")
+)
+
+# Rooms this process has already dispatched the agent worker to.
+_dispatched_rooms: set[str] = set()
+
+
+async def _get_runtime(session_id: str) -> Any:
+    """Get or create (and bootstrap) the BrainRuntime for one session."""
+    async with _runtimes_lock:
+        runtime = active_runtimes.get(session_id)
+        if runtime is None:
+            runtime = build_brain_runtime(session_id=session_id)
+            try:
+                await runtime.ensure_ready()
+            except Exception as e:
+                print(f"Qdrant bootstrap notice: {e}")
+            active_runtimes[session_id] = runtime
+
+            while len(active_runtimes) > MAX_ACTIVE_RUNTIMES:
+                _, evicted = active_runtimes.popitem(last=False)
+                try:
+                    await evicted.close()
+                except Exception as e:
+                    print(f"Evicted runtime close notice: {e}")
+        return runtime
+
+
+@app.on_event("shutdown")
+async def _close_all_runtimes() -> None:
+    """Close every live BrainRuntime on server shutdown."""
+    for _, runtime in list(active_runtimes.items()):
+        try:
+            await runtime.close()
+        except Exception:
+            pass
+    active_runtimes.clear()
 
 
 # Generate LiveKit Token & Dispatch Agent
@@ -34,8 +84,18 @@ active_runtimes: dict[str, Any] = {}
 async def get_token(room: str | None = None, username: str | None = None):
     if not room:
         room = os.getenv("FIELDMATE_ROOM_NAME", "fieldmate_dev_room")
-    if not username:
-        username = os.getenv("FIELDMATE_USER_ID", "tech_john_doe")
+
+    # Identity is configured server-side. Accepting arbitrary client
+    # usernames would let anyone read another user's semantic-cache
+    # partition, so honor the query parameter only behind an
+    # explicit opt-in flag.
+    if (
+        os.getenv("FIELDMATE_ALLOW_CLIENT_USERNAME", "false").lower() == "true"
+        and username
+    ):
+        identity = username
+    else:
+        identity = os.getenv("FIELDMATE_USER_ID", "tech_john_doe")
 
     api_key = os.getenv("LIVEKIT_API_KEY")
     api_secret = os.getenv("LIVEKIT_API_SECRET")
@@ -46,8 +106,8 @@ async def get_token(room: str | None = None, username: str | None = None):
         
     token = (
         api.AccessToken(api_key, api_secret)
-        .with_identity(username)
-        .with_name(username)
+        .with_identity(identity)
+        .with_name(identity)
         .with_grants(
             api.VideoGrants(
                 room_join=True,
@@ -57,17 +117,26 @@ async def get_token(room: str | None = None, username: str | None = None):
     ).to_jwt()
 
     # Ensure fieldmate agent worker is dispatched to the room
-    try:
-        lkapi = api.LiveKitAPI(url, api_key, api_secret)
-        await lkapi.agent_dispatch.create_dispatch(
-            api.CreateAgentDispatchRequest(
-                agent_name="fieldmate",
-                room=room,
+    # (at most once per room per process).
+    if room not in _dispatched_rooms:
+        lkapi = None
+        try:
+            lkapi = api.LiveKitAPI(url, api_key, api_secret)
+            await lkapi.agent_dispatch.create_dispatch(
+                api.CreateAgentDispatchRequest(
+                    agent_name="fieldmate",
+                    room=room,
+                )
             )
-        )
-        await lkapi.aclose()
-    except Exception as e:
-        print(f"Agent dispatch status: {e}")
+            _dispatched_rooms.add(room)
+        except Exception as e:
+            print(f"Agent dispatch status: {e}")
+        finally:
+            if lkapi is not None:
+                try:
+                    await lkapi.aclose()
+                except Exception:
+                    pass
 
     return {"token": token, "url": url, "room": room}
 
@@ -84,28 +153,36 @@ async def inspect_hardware(
         if not image_bytes:
             return JSONResponse(status_code=400, content={"error": "Empty image provided."})
 
-        if session_id not in active_runtimes:
-            runtime = build_brain_runtime(session_id=session_id)
-            try:
-                await runtime.ensure_ready()
-            except Exception as e:
-                print(f"Qdrant bootstrap notice: {e}")
-            active_runtimes[session_id] = runtime
-
-        runtime = active_runtimes[session_id]
+        runtime = await _get_runtime(session_id)
         result = await runtime.brain.process_image(
             image_bytes=image_bytes,
             user_utterance=user_utterance,
         )
 
         decision = result.decision
+
+        # Check if clarification came from the retrieval
+        # confidence gate (referential query with low score).
+        retrieval_clarification = False
+        if decision is None and result.response:
+            # Brain returns clarification as response with
+            # decision=None when the confidence gate fires.
+            retrieval_clarification = True
+
         return {
             "response": result.response,
             "hypothesis": decision.hypothesis if decision else None,
             "confidence": decision.confidence if decision else 0.0,
             "next_action": decision.next_action if decision else None,
-            "clarification_needed": decision.clarification_needed if decision else False,
-            "clarification_question": decision.clarification_question if decision else None,
+            "clarification_needed": (
+                (decision.clarification_needed if decision else False)
+                or retrieval_clarification
+            ),
+            "clarification_question": (
+                (decision.clarification_question if decision else None)
+                or (result.response if retrieval_clarification else None)
+            ),
+            "retrieval_clarification": retrieval_clarification,
             "turn": result.turn,
             "generation": result.generation,
         }

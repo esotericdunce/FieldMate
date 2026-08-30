@@ -24,7 +24,7 @@ class QdrantMemoryRepository:
 
     Architecture:
 
-        MemoryManager
+        Brain / ingest pipeline
               |
               v
         QdrantMemoryRepository

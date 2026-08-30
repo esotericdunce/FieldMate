@@ -131,15 +131,20 @@ async def ingest_record(
     detected_oem = equipment_family or detect_oem(content)
     detected_faults = fault_codes or extract_fault_codes(content)
 
+    # Ingested documentation starts as CANDIDATE knowledge.
+    # It is authoritative in origin but unverified by FieldMate's
+    # own evidence lifecycle; promotion to VERIFIED should happen
+    # through MemoryManager-style confirmation, not blindly.
     record = MemoryRecord(
         memory_type=memory_type,
-        status=MemoryStatus.VERIFIED,
+        status=MemoryStatus.CANDIDATE,
         content=content.strip(),
-        confidence=1.0,
+        confidence=0.85,
         equipment_model=equipment_model,
         equipment_family=detected_oem,
         fault_codes=detected_faults,
         evidence=[evidence],
+        metadata={"source": "ingest", "reference_id": source_ref},
     )
 
     point_id = await repo.upsert_memory(record)
@@ -288,7 +293,9 @@ async def main() -> None:
             dir_path = Path(args.dir)
             if dir_path.is_dir():
                 total_chunks = 0
-                files = [p for p in dir_path.rglob("*") if p.is_file() and p.suffix.lower() in (".md", ".txt", ".json", ".pdf", ".epub")]
+                # NOTE: .epub intentionally excluded - no epub parser is
+                # available, and reading the binary as text would ingest garbage.
+                files = [p for p in dir_path.rglob("*") if p.is_file() and p.suffix.lower() in (".md", ".txt", ".json", ".pdf")]
                 logger.info("Starting ingestion for %d document(s) in %s", len(files), dir_path)
                 for p in files:
                     count = await ingest_file(

@@ -176,6 +176,9 @@ class StateEngine:
             EventType.USER_MESSAGE:
                 self._user_message,
 
+            EventType.ASSISTANT_MESSAGE:
+                self._assistant_message,
+
             EventType.EQUIPMENT_IDENTIFIED:
                 self._equipment_identified,
 
@@ -217,6 +220,9 @@ class StateEngine:
 
             EventType.RESOLUTION_CONFIRMED:
                 self._resolution_confirmed,
+
+            EventType.CLARIFICATION_ASKED:
+                self._clarification_asked,
 
             EventType.CASE_CLOSED:
                 self._case_closed,
@@ -390,6 +396,63 @@ class StateEngine:
 
         self.session.conversation.turn_id = turn_id
 
+    def _assistant_message(
+        self,
+        event: DomainEvent,
+    ) -> None:
+        message = event.payload.get(
+            "message"
+        )
+
+        if not isinstance(
+            message,
+            str,
+        ):
+            raise StateTransitionError(
+                "ASSISTANT_MESSAGE requires "
+                "string 'message'"
+            )
+
+        message = message.strip()
+
+        if not message:
+            raise StateTransitionError(
+                "ASSISTANT_MESSAGE cannot be empty"
+            )
+
+        self.session.conversation.add_assistant_message(
+            message
+        )
+
+    def _clarification_asked(
+        self,
+        event: DomainEvent,
+    ) -> None:
+        """
+        Record that a clarification question was asked.
+
+        Sets awaiting_clarification=True and stores the
+        retrieval context so the next user message can
+        be treated as a clarification response.
+        """
+        question = event.payload.get("question")
+        if not isinstance(question, str) or not question.strip():
+            raise StateTransitionError(
+                "CLARIFICATION_ASKED requires non-empty 'question'"
+            )
+
+        context = event.payload.get("context")
+        if context is not None and not isinstance(context, str):
+            raise StateTransitionError(
+                "CLARIFICATION_ASKED 'context' must be a string or None"
+            )
+
+        self.session.diagnostic.awaiting_clarification = True
+        self.session.diagnostic.pending_clarification_context = (
+            context.strip() if isinstance(context, str) and context.strip() else None
+        )
+        self.session.diagnostic.clarification_asked_at = utc_now()
+
     # =========================================================
     # EQUIPMENT
     # =========================================================
@@ -414,11 +477,21 @@ class StateEngine:
             "component",
         )
 
+        # The reasoning prompt documents an "oem" key in its
+        # equipment_identified example. Accept it as an alias for
+        # manufacturer instead of silently dropping it.
+        payload_fields = dict(event.payload)
+        if (
+            "oem" in payload_fields
+            and "manufacturer" not in payload_fields
+        ):
+            payload_fields["manufacturer"] = payload_fields.pop("oem")
+
         for field_name in allowed_fields:
-            if field_name not in event.payload:
+            if field_name not in payload_fields:
                 continue
 
-            value = event.payload[field_name]
+            value = payload_fields[field_name]
 
             if value is not None and not isinstance(
                 value,
@@ -630,10 +703,14 @@ class StateEngine:
         confidence = float(
             event.payload.get(
                 "confidence",
-                1.0,
+                0.8,
             )
         )
 
+        # Visual facts originate from a vision-model reading of a
+        # single frame. They are recorded observations, not
+        # independently verified physical measurements, so they are
+        # stored as REPORTED rather than VERIFIED.
         visual_facts = event.payload.get("visual_facts", [])
         for fact in visual_facts:
             self.session.diagnostic.observations.append(
@@ -641,8 +718,8 @@ class StateEngine:
                     name="visual_fact",
                     value=fact,
                     source=ObservationSource.CAMERA_VISION,
-                    status=ObservationStatus.VERIFIED,
-                    confidence=confidence,
+                    status=ObservationStatus.REPORTED,
+                    confidence=min(confidence, 0.8),
                 )
             )
 
@@ -677,7 +754,7 @@ class StateEngine:
                     name=f"hardware_identifier:{key}",
                     value=value,
                     source=ObservationSource.CAMERA_VISION,
-                    status=ObservationStatus.VERIFIED,
+                    status=ObservationStatus.REPORTED,
                     confidence=confidence,
                 )
             )
@@ -689,7 +766,7 @@ class StateEngine:
                     name="ocr_text",
                     value=ocr_text,
                     source=ObservationSource.CAMERA_VISION,
-                    status=ObservationStatus.VERIFIED,
+                    status=ObservationStatus.REPORTED,
                     confidence=confidence,
                 )
             )
@@ -999,6 +1076,53 @@ class StateEngine:
             "contradicting_evidence",
             [],
         )
+
+        # -----------------------------------------------------
+        # DEDUPLICATE
+        #
+        # The reasoning model routinely restates the current best
+        # hypothesis every turn. Restating must refine the existing
+        # hypothesis rather than append an unbounded duplicate list.
+        # -----------------------------------------------------
+
+        existing = self._find_hypothesis(description)
+
+        if existing is not None:
+            existing.confidence = max(
+                existing.confidence,
+                confidence,
+            )
+
+            _rank = {
+                HypothesisStatus.POSSIBLE: 0,
+                HypothesisStatus.LIKELY: 1,
+                HypothesisStatus.CONFIRMED: 2,
+                HypothesisStatus.REJECTED: -1,
+            }
+
+            if status == HypothesisStatus.REJECTED:
+                existing.status = HypothesisStatus.REJECTED
+            elif _rank[status] > _rank[existing.status]:
+                existing.status = status
+
+            if (
+                existing.status
+                in (
+                    HypothesisStatus.LIKELY,
+                    HypothesisStatus.CONFIRMED,
+                )
+            ):
+                self.session.diagnostic.current_hypothesis = (
+                    existing.description
+                )
+            elif (
+                self.session.diagnostic.current_hypothesis
+                == existing.description
+                and existing.status
+                == HypothesisStatus.REJECTED
+            ):
+                self.session.diagnostic.current_hypothesis = None
+            return
 
         hypothesis = Hypothesis(
             description=description,

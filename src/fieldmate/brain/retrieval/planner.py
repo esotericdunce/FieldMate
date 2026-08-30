@@ -235,6 +235,99 @@ def _has_multiple_diagnostic_signals(
     return signals >= 2
 
 
+
+# ============================================================
+# REFERENTIAL QUERY DETECTION
+# ============================================================
+
+
+REFERENTIAL_TEMPORAL = re.compile(
+    r"\b(?:few days?|last week|yesterday|earlier|today|"
+    r"before|previous|recently|couple days?|day before|"
+    r"last time|a while back|some time ago)\b",
+    re.IGNORECASE,
+)
+
+REFERENTIAL_DEMONSTRATIVE = re.compile(
+    r"\b(?:that|the|this|my)\s+"
+    r"(?:\w+\s+)?"
+    r"(?:issue|problem|fix|thing|error|bug|driver|"
+    r"solution|workaround)\b",
+    re.IGNORECASE,
+)
+
+REFERENTIAL_AGAIN = re.compile(
+    r"\b(?:same|again|back|recurring|returning|"
+    r"happening again|came back|keeps happening)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class ReferentialSignal:
+    """Detected referential query characteristics."""
+    is_referential: bool
+    confidence: float
+    signals: list[str]
+    temporal_window_days: int | None = None
+
+
+def detect_referential(text: str) -> ReferentialSignal:
+    """
+    Detect if a query references past context rather than
+    describing a new problem.
+
+    Returns ReferentialSignal with detection results.
+    """
+    signals: list[str] = []
+    confidence = 0.0
+
+    if REFERENTIAL_TEMPORAL.search(text):
+        signals.append("temporal")
+        confidence = max(confidence, 0.9)
+
+    if REFERENTIAL_DEMONSTRATIVE.search(text):
+        signals.append("demonstrative")
+        confidence = max(confidence, 0.85)
+
+    if REFERENTIAL_AGAIN.search(text):
+        signals.append("again_pattern")
+        confidence = max(confidence, 0.9)
+
+    # Short query heuristic: few words, no fault codes, no equipment
+    words = text.split()
+    if len(words) <= 8 and not signals:
+        has_tech = any(
+            w.lower() in ("driver", "bios", "wifi", "screen", "battery",
+                           "ram", "cpu", "gpu", "ssd", "usb", "network")
+            for w in words
+        )
+        if has_tech:
+            signals.append("short_query")
+            confidence = max(confidence, 0.65)
+
+    # Extract temporal window
+    temporal_window = None
+    text_lower = text.lower()
+    if "few days" in text_lower or "couple days" in text_lower:
+        temporal_window = 7
+    elif "last week" in text_lower:
+        temporal_window = 7
+    elif "yesterday" in text_lower:
+        temporal_window = 2
+    elif "today" in text_lower:
+        temporal_window = 1
+    elif "last time" in text_lower or "a while back" in text_lower:
+        temporal_window = 30
+
+    return ReferentialSignal(
+        is_referential=bool(signals),
+        confidence=confidence,
+        signals=signals,
+        temporal_window_days=temporal_window,
+    )
+
+
 # ============================================================
 # PUBLIC PLANNER
 # ============================================================
@@ -245,6 +338,7 @@ def plan_retrieval(
     *,
     has_equipment_context: bool = False,
     has_fault_context: bool = False,
+    is_referential: bool = False,
 ) -> RetrievalPlan:
     """
     Choose the cheapest retrieval strategy that is likely to
@@ -414,6 +508,26 @@ def plan_retrieval(
                 "equipment_context_semantic_query"
             ),
             confidence=0.90,
+        )
+
+    # --------------------------------------------------------
+    # REFERENTIAL QUERY
+    # --------------------------------------------------------
+    #
+    # When the user references past context ("the driver issue
+    # from last week"), HYBRID is preferred because dense handles
+    # the semantic "what was the issue" while sparse preserves
+    # the keyword signal.
+    #
+    # This comes AFTER fault-code and multi-signal checks so
+    # that precise queries (e.g. "0x124 WHEA") route to their
+    # optimal mode first.
+
+    if is_referential:
+        return RetrievalPlan(
+            mode=RetrievalMode.HYBRID,
+            reason="referential_query",
+            confidence=0.92,
         )
 
     # --------------------------------------------------------

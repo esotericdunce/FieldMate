@@ -34,8 +34,10 @@ from fieldmate.brain.retrieval.orchestrator import (
 from fieldmate.brain.retrieval.semantic_cache import (
     QdrantSemanticCache,
 )
+from fieldmate.brain.retrieval.stabilizer import (
+    QueryStabilizer,
+)
 
-from fieldmate.brain.models import DiagnosticContext
 from fieldmate.brain.runtime import build_brain_runtime
 from fieldmate.brain.voice_router import (
     ParallelTurnRouter,
@@ -627,53 +629,6 @@ def is_technical(
     )
 
 
-def extract_identifiers(
-    text: str,
-) -> tuple[str, ...]:
-    """
-    Extract high-value lexical identifiers.
-
-    These are used only by the speculative query stabilizer.
-    """
-
-    normalized = normalize_text(
-        text
-    )
-
-    identifiers = set(
-        match.group(0).upper()
-        for match in FAULT_CODE_RE.finditer(
-            normalized
-        )
-    )
-
-    lower = normalized.lower()
-
-    for term in (
-        "lenovo",
-        "dell",
-        "hp",
-        "asus",
-        "windows",
-        "wifi",
-        "wi-fi",
-        "ethernet",
-        "bluetooth",
-        "bios",
-        "uefi",
-        "device manager",
-        "event viewer",
-    ):
-        if term in lower:
-            identifiers.add(term)
-
-    return tuple(
-        sorted(
-            identifiers
-        )
-    )
-
-
 def clip_text(
     text: str,
     limit: int,
@@ -919,162 +874,6 @@ def serialize_retrieval_context(
         serialized,
         MAX_EVIDENCE_CHARS,
     )
-
-
-# ============================================================
-# QUERY STABILIZER
-# ============================================================
-
-class QueryStabilizer:
-    """
-    Controls speculative Qdrant retrieval from Flux partials.
-
-    Bad:
-
-        "My"
-        "My Dell"
-        "My Dell laptop"
-        "My Dell laptop keeps"
-        "My Dell laptop keeps disconnecting"
-
-    each independently hitting Qdrant.
-
-    Good:
-
-        partial
-          ↓
-        normalize
-          ↓
-        meaningful delta?
-          ↓
-        speculate
-
-    High-value identifiers can bypass the normal delta threshold.
-    """
-
-    def __init__(
-        self,
-        *,
-        min_chars: int,
-        min_interval_ms: int,
-    ) -> None:
-
-        self.min_chars = min_chars
-
-        self.min_interval_seconds = (
-            min_interval_ms / 1000
-        )
-
-        self.last_query = ""
-
-        self.last_identifiers: tuple[
-            str,
-            ...
-        ] = ()
-
-        self.last_launch_at = 0.0
-
-    def consider(
-        self,
-        transcript: str,
-    ) -> str | None:
-
-        normalized = normalize_text(
-            transcript
-        )
-
-        if len(normalized) < self.min_chars:
-            return None
-
-        if not is_technical(
-            normalized
-        ):
-            return None
-
-        identifiers = extract_identifiers(
-            normalized
-        )
-
-        now = time.perf_counter()
-
-        identifier_changed = (
-            identifiers
-            != self.last_identifiers
-        )
-
-        elapsed = (
-            now - self.last_launch_at
-        )
-
-        # Always allow a newly introduced fault/model/
-        # Windows identifier to trigger speculation.
-        if identifier_changed:
-            meaningful = True
-
-        else:
-
-            if elapsed < self.min_interval_seconds:
-                return None
-
-            meaningful = (
-                self._meaningfully_changed(
-                    self.last_query,
-                    normalized,
-                )
-            )
-
-        if not meaningful:
-            return None
-
-        self.last_query = normalized
-
-        self.last_identifiers = identifiers
-
-        self.last_launch_at = now
-
-        return normalized
-
-    def reset(self) -> None:
-        """Reset speculative state at a finalized turn boundary."""
-
-        self.last_query = ""
-        self.last_identifiers = ()
-        self.last_launch_at = 0.0
-
-    @staticmethod
-    def _meaningfully_changed(
-        old: str,
-        new: str,
-    ) -> bool:
-
-        if not old:
-            return True
-
-        old_tokens = old.lower().split()
-        new_tokens = new.lower().split()
-
-        if len(new_tokens) <= len(
-            old_tokens
-        ):
-            return False
-
-        # Ignore tiny one-word expansions.
-        added = new_tokens[
-            len(old_tokens):
-        ]
-
-        if len(added) <= 1:
-            return False
-
-        # New technical content is more valuable.
-        if any(
-            token in TECHNICAL_TERMS
-            for token in added
-        ):
-            return True
-
-        # Otherwise require enough new content.
-        return len(added) >= 3
 
 
 # ============================================================
@@ -1354,9 +1153,21 @@ class VoiceBrain:
         owner_id: str | None = None,
     ) -> Any:
 
+        # Thread canonical diagnostic state so retrieval performs
+        # state-aware evidence ranking and contradiction handling.
+        diagnostic_state = None
+        if self.canonical_brain is not None:
+            try:
+                diagnostic_state = (
+                    self.canonical_brain.state.session.diagnostic
+                )
+            except Exception:
+                diagnostic_state = None
+
         return await self.retrieval.retrieve(
             query,
             owner_id=owner_id or self.owner_id,
+            state=diagnostic_state,
             limit=RETRIEVAL_LIMIT,
         )
 
@@ -1878,6 +1689,11 @@ async def entrypoint(
     # partial startup failures can shut down cleanly.
     prefetch_tasks: set[asyncio.Task] = set()
 
+    # Fire-and-forget canonical-brain bookkeeping tasks.
+    # Strongly referenced so asyncio cannot garbage-collect them
+    # mid-flight, and drained during shutdown.
+    background_tasks: set[asyncio.Task] = set()
+
     try:
 
         config = (
@@ -2018,10 +1834,6 @@ async def entrypoint(
         logger.info(
             ">>> QDRANT + GROQ READY %.1f ms",
             (time.perf_counter() - qdrant_started) * 1000,
-        )
-
-        parallel_router = ParallelTurnRouter(
-            qdrant_timeout_ms=RETRIEVAL_TIMEOUT_MS,
         )
 
         # ----------------------------------------------------
@@ -2165,14 +1977,16 @@ async def entrypoint(
         # LOCAL TURN STATE
         # ----------------------------------------------------
 
+        # Entity-based transcript stabilizer from the retrieval layer.
+        # It tracks newly recognized OEMs, model numbers, fault codes,
+        # components and symptoms to decide when a streaming partial
+        # has gained something worth speculating on.
         stabilizer = QueryStabilizer(
-            min_chars=(
-                PREFETCH_MIN_CHARS
-            ),
-            min_interval_ms=(
-                PREFETCH_MIN_INTERVAL_MS
-            ),
+            min_words_change=3,
+            min_query_words=3,
         )
+
+        _last_spec_launch = [0.0]
 
         generations = (
             GenerationController()
@@ -2196,16 +2010,38 @@ async def entrypoint(
             transcript: str,
         ) -> None:
 
-            query = stabilizer.consider(
-                transcript
-            )
+            normalized = normalize_text(transcript)
 
-            if query is None:
+            if len(normalized) < PREFETCH_MIN_CHARS:
                 return
+
+            if not is_technical(normalized):
+                return
+
+            result = stabilizer.process_partial(normalized)
+
+            if not (
+                result.is_stable
+                and result.has_meaningful_delta
+            ):
+                return
+
+            now = time.perf_counter()
+
+            # Rate-limit speculation unless a genuinely new OEM /
+            # model / fault identifier just appeared.
+            if (
+                now - _last_spec_launch[0]
+                < (PREFETCH_MIN_INTERVAL_MS / 1000.0)
+                and not result.new_entities
+            ):
+                return
+
+            _last_spec_launch[0] = now
 
             task = asyncio.create_task(
                 brain.speculate(
-                    query
+                    result.normalized_text
                 )
             )
 
@@ -2219,7 +2055,7 @@ async def entrypoint(
 
             logger.debug(
                 ">>> SPECULATIVE QUERY: %s",
-                query,
+                result.normalized_text,
             )
 
         # ----------------------------------------------------
@@ -2315,6 +2151,59 @@ async def entrypoint(
                     )
                     return
 
+                # ------------------------------------------------
+                # CLARIFICATION RESPONSE FAST PATH
+                #
+                # If the previous turn asked a clarification
+                # question (confidence gate), the canonical brain
+                # already has awaiting_clarification=True. Skip
+                # the parallel Groq+Qdrant path and let the
+                # canonical brain handle this as a clarification
+                # response with enriched context.
+                # ------------------------------------------------
+
+                _clarification_pending = False
+                if (
+                    brain.canonical_brain
+                    and getattr(
+                        brain.canonical_brain.state.session.diagnostic,
+                        "awaiting_clarification",
+                        False,
+                    )
+                ):
+                    _clarification_pending = True
+                    logger.info(
+                        ">>> CLARIFICATION RESPONSE DETECTED "
+                        "using canonical brain"
+                    )
+
+                if _clarification_pending and brain.canonical_brain:
+                    # Let canonical brain process the clarification
+                    # response with enriched context.
+                    try:
+                        bg_result = await brain.canonical_brain.process(
+                            transcript,
+                            technical=is_technical(transcript),
+                        )
+                        clarification_response = bg_result.response if bg_result else ""
+                    except Exception:
+                        logger.exception(
+                            ">>> CLARIFICATION CANONICAL BRAIN FAILED"
+                        )
+                        clarification_response = ""
+
+                    if clarification_response and generations.is_current(generation):
+                        history.add_user(transcript)
+                        history.add_assistant(clarification_response)
+                        try:
+                            await session.say(
+                                clarification_response,
+                                allow_interruptions=False,
+                            )
+                        except Exception:
+                            logger.exception(">>> CLARIFICATION SPEECH FAILED")
+                    return
+
                 response_parts: list[str] = []
 
                 parallel_router = (
@@ -2395,30 +2284,33 @@ async def entrypoint(
                         response_text = "".join(response_parts).strip()
                         if response_text and generations.is_current(generation):
                             history.add_assistant(response_text)
-                            if retrieval and getattr(retrieval, "semantic_cache", None):
-                                if hasattr(retrieval.semantic_cache, "store_background"):
-                                    retrieval.semantic_cache.store_background(
-                                        transcript,
-                                        DiagnosticContext(),
-                                        response_text=response_text,
-                                        owner_id=user_identity,
-                                    )
-                                else:
-                                    asyncio.create_task(
-                                        retrieval.semantic_cache.store(
-                                            transcript,
-                                            DiagnosticContext(),
-                                            response_text=response_text,
-                                            owner_id=user_identity,
-                                        )
-                                    )
+
+                            # NOTE: deliberately no voice-side semantic-cache
+                            # store here. The RetrievalOrchestrator already
+                            # caches grounded contexts; storing bare responses
+                            # with empty context guards polluted the cache with
+                            # fake "verified resolution" evidence.
+
                             if hasattr(brain, "canonical_brain") and brain.canonical_brain:
-                                asyncio.create_task(
+                                def _log_bg_done(task: asyncio.Task) -> None:
+                                    background_tasks.discard(task)
+                                    if task.cancelled():
+                                        return
+                                    exc = task.exception()
+                                    if exc is not None:
+                                        logger.warning(
+                                            ">>> CANONICAL BRAIN BOOKKEEPING FAILED: %s",
+                                            exc,
+                                        )
+
+                                _bg = asyncio.create_task(
                                     brain.canonical_brain.process(
                                         transcript,
                                         technical=is_technical(transcript),
                                     )
                                 )
+                                background_tasks.add(_bg)
+                                _bg.add_done_callback(_log_bg_done)
                             total_elapsed = (
                                 time.perf_counter()
                                 - started
@@ -2729,6 +2621,20 @@ async def entrypoint(
 
             await asyncio.gather(
                 *prefetch_tasks,
+                return_exceptions=True,
+            )
+
+        for task in list(
+            background_tasks
+        ):
+
+            if not task.done():
+                task.cancel()
+
+        if background_tasks:
+
+            await asyncio.gather(
+                *background_tasks,
                 return_exceptions=True,
             )
 

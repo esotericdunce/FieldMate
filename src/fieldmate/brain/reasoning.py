@@ -192,14 +192,10 @@ class ReasoningManager:
         payload: dict[str, Any],
     ) -> str:
 
-        prompt = (
-            self.system_prompt
-            + "\n\nDIAGNOSTIC PACKET:\n"
-            + json.dumps(
-                payload,
-                ensure_ascii=False,
-                default=str,
-            )
+        packet_json = json.dumps(
+            payload,
+            ensure_ascii=False,
+            default=str,
         )
 
         response = (
@@ -208,8 +204,12 @@ class ReasoningManager:
                 messages=[
                     {
                         "role": "system",
-                        "content": prompt,
-                    }
+                        "content": self.system_prompt,
+                    },
+                    {
+                        "role": "user",
+                        "content": "DIAGNOSTIC PACKET:\n" + packet_json,
+                    },
                 ],
                 temperature=0,
                 max_tokens=self.max_tokens,
@@ -303,13 +303,22 @@ class ReasoningManager:
             if isinstance(update, dict)
         )
 
+        # A valid JSON envelope with an empty response must not
+        # raise (DiagnosticDecision rejects empty responses).
+        # Fall back to the raw model output so the technician
+        # still gets an answer.
+        response_text = str(
+            data.get(
+                "response",
+                "",
+            )
+        ).strip()
+
+        if not response_text:
+            response_text = raw
+
         return DiagnosticDecision(
-            response=str(
-                data.get(
-                    "response",
-                    "",
-                )
-            ).strip(),
+            response=response_text,
 
             hypothesis=data.get(
                 "hypothesis"

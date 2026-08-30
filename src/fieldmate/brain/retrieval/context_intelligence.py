@@ -172,7 +172,7 @@ class ContextIntelligence:
             state.equipment,
             "model",
             None,
-        )
+        ) if state else None
 
         if (
             state_model
@@ -251,6 +251,24 @@ class ContextIntelligence:
             # relevance bonus. We want preservation, not
             # automatic promotion.
             score += 0.08
+
+        # ----------------------------------------------------
+        # Recency boost.
+        # ----------------------------------------------------
+        #
+        # Memories from the last 24 hours get a strong boost.
+        # This helps referential queries like "the driver issue
+        # from a few days back" find recent resolutions.
+
+        if evidence._created_at_ts > 0:
+            import time as _time
+            age_hours = (_time.time() - evidence._created_at_ts) / 3600
+            if age_hours < 24:
+                score += 0.12
+            elif age_hours < 168:  # 7 days
+                score += 0.06
+            elif age_hours < 720:  # 30 days
+                score += 0.02
 
         # ----------------------------------------------------
         # Bound score.
@@ -855,8 +873,6 @@ class ContextIntelligence:
                 budgeted.neutral_evidence
             )
         )
-        print(f"DEBUG ContextIntelligence: evidence_items={len(evidence_items)}, selected={len(selected)}", flush=True)
-
         return context_from_evidence(
             selected,
 

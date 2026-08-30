@@ -9,9 +9,11 @@ from typing import Any
 
 logger = logging.getLogger("fieldmate.vision")
 
+# Groq-hosted multimodal model used for hardware inspection.
+# Overridable via GROQ_VISION_MODEL.
 DEFAULT_VISION_MODEL = os.getenv(
     "GROQ_VISION_MODEL",
-    "qwen/qwen3.6-27b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
 )
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB safety limit
 
@@ -93,7 +95,8 @@ def _parse_loose_json(text: str) -> dict[str, Any]:
 class VisionEngine:
     """
     Extracts objective physical hardware observations, OCR text, and
-    hardware identifiers from inspection images using Llama 4 Scout on Groq.
+    hardware identifiers from inspection images using the configured
+    Groq vision model (default: meta-llama/llama-4-scout-17b-16e-instruct).
     """
 
     def __init__(

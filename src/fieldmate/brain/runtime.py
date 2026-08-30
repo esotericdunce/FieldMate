@@ -7,7 +7,6 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from fieldmate.brain.brain import Brain
-from fieldmate.brain.memory.manager import MemoryManager
 from fieldmate.brain.qdrant.config import QdrantConfig
 from fieldmate.brain.qdrant.repository import QdrantMemoryRepository
 from fieldmate.brain.reasoning import ReasoningManager
@@ -86,9 +85,7 @@ class BrainRuntime:
              +
         RetrievalOrchestrator
              +
-        MemoryManager
-             +
-        Groq ReasoningManager
+        Groq ReasoningManager / VisionEngine
              ↓
            Brain
     """
@@ -132,7 +129,7 @@ def build_brain_runtime(
     application startup before accepting diagnostic turns.
     """
 
-    resolved_owner = owner_id or os.getenv("FIELD_USER_ID", "tech_john_doe")
+    resolved_owner = owner_id or os.getenv("FIELDMATE_USER_ID", "tech_john_doe")
 
     session = FieldMateSession(
         session_id=session_id,
@@ -204,8 +201,6 @@ def build_brain_runtime(
     else:
         semantic_cache = getattr(retrieval, "semantic_cache", None)
 
-    memory = MemoryManager()
-
     groq = AsyncOpenAI(
         api_key=os.environ.get("GROQ_API_KEY", "mock-key"),
         base_url=os.getenv(
@@ -235,14 +230,13 @@ def build_brain_runtime(
         client=groq,
         model=os.getenv(
             "GROQ_VISION_MODEL",
-            "qwen/qwen3.6-27b",
+            DEFAULT_VISION_MODEL,
         ),
     )
 
     brain = Brain(
         state=state,
         retrieval=retrieval,
-        memory=memory,
         reasoning=reasoning,
         vision=vision,
     )

@@ -35,7 +35,7 @@ Unlike generic conversational RAG (Retrieval-Augmented Generation) chatbots, Fie
 ## ✨ Key Features
 
 - ⚡ **Multi-Tier Semantic Caching:** Sub-millisecond (`<0.1ms`) LRU cache and sub-`15ms` Qdrant vector semantic caching with per-user isolation and context guards to eliminate redundant LLM generation.
-- 👁️ **Multimodal Vision Inspection:** Real-time visual analysis powered by `Qwen 3.6-27B Vision` to inspect motherboard schematics, error codes, port damage, and hardware serial barcodes directly over WebRTC.
+- 👁️ **Multimodal Vision Inspection:** Real-time visual analysis powered by Groq vision (`Llama 4 Scout`) to inspect motherboard schematics, error codes, port damage, and hardware serial barcodes via HUD camera snapshots.
 - 🧠 **Canonical State Engine:** Deterministic rule-based engine enforcing immutable event logs, turn fencing, and atomic rollbacks so LLM hallucinations never corrupt diagnostic state.
 - 🎙️ **Streaming Voice Pipeline:** WebRTC powered by LiveKit with Deepgram Flux STT and Rime WebSocket TTS for an instant, human-like conversational flow.
 - 🎛️ **Query Stabilizer & Speculative Prefetching:** Stabilizes streaming transcript deltas and prefetches relevant technical evidence into memory before the technician finishes speaking.
@@ -53,7 +53,7 @@ flowchart TD
         Tech["👨‍🔧 Technician (Voice & Live Camera)"]
         LiveKit["⚡ LiveKit WebRTC Transport"]
         DeepgramSTT["🎧 Deepgram Flux Streaming STT"]
-        VisionEngine["👁️ Multimodal Vision Engine (Qwen-Vision)"]
+        VisionEngine["👁️ Multimodal Vision Engine (Groq Vision)"]
     end
 
     subgraph Memory_Layer["🧠 Qdrant Dual-Layer Memory & Cache"]
@@ -127,11 +127,11 @@ To eliminate redundant LLM inference during standard troubleshooting flows:
 - **Multi-Turn Query Enrichment:** Automatically prepends conversational context for concise/elliptical technician queries (e.g. Turn 1: *"Dell laptop overheating"*, Turn 2: *"how to clean fans"*).
 
 ### 4. 👁️ Multimodal Vision Inspection Engine
-Integrated via WebRTC and REST API, technicians can share their camera feed to inspect:
+Integrated via a REST API, technicians capture camera snapshots from the HUD to inspect:
 - Motherboard component markings and blown capacitors.
 - BIOS POST error codes and BSOD stop codes.
 - Hardware model/serial barcodes and port physical damage.
-- Powered by `Qwen 3.6-27B Vision` via Groq LPU, with findings committed directly to the canonical State Engine.
+- Powered by `meta-llama/llama-4-scout-17b-16e-instruct` on Groq (configurable via `GROQ_VISION_MODEL`), with findings committed directly to the canonical State Engine.
 
 ### 5. 🔒 Deterministic State Engine & Atomic Rollback
 Canonical diagnostic state is owned strictly by the application, never by the LLM:
@@ -226,7 +226,7 @@ FieldMate is engineered for ultra-low-latency real-time voice and multimodal int
 - [x] Build multi-tier semantic cache (LRU + Qdrant Cloud Vector Cache)
 - [x] Design deterministic canonical state engine with atomic rollback
 - [x] Stream Deepgram Flux STT & Rime Neural TTS over WebSockets
-- [x] Implement Multimodal Vision Inspection (`Qwen 3.6-27B Vision` OCR)
+- [x] Implement Multimodal Vision Inspection (Llama 4 Scout OCR)
 - [x] Multi-turn elliptical query enrichment and context-guarded cache isolation
 - [ ] Add active acoustic diagnostics (fan vibration & coil whine spectral analysis)
 - [ ] Electron desktop companion app for direct OEM hardware telemetry ingestion

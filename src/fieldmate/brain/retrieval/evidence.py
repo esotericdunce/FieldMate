@@ -52,6 +52,8 @@ class Evidence:
 
     retrieval_mode: str = "dense"
 
+    _created_at_ts: float = 0.0  # epoch seconds, for recency ranking
+
 
 # ============================================================
 # CONSTANTS
@@ -744,6 +746,23 @@ def normalize_evidence(
         )
 
         # ----------------------------------------------------
+        # CREATED_AT (epoch seconds for recency ranking)
+        # ----------------------------------------------------
+
+        created_at_raw = payload.get("created_at")
+        _created_at_ts = 0.0
+        if created_at_raw:
+            if isinstance(created_at_raw, (int, float)):
+                _created_at_ts = float(created_at_raw)
+            elif isinstance(created_at_raw, str):
+                try:
+                    from datetime import datetime, timezone
+                    dt = datetime.fromisoformat(created_at_raw.replace("Z", "+00:00"))
+                    _created_at_ts = dt.timestamp()
+                except (ValueError, TypeError):
+                    pass
+
+        # ----------------------------------------------------
         # RELATION
         # ----------------------------------------------------
 
@@ -777,6 +796,7 @@ def normalize_evidence(
                 relation=relation,
                 case_reference=case_reference,
                 retrieval_mode=retrieval_mode,
+                _created_at_ts=_created_at_ts,
             )
         )
 

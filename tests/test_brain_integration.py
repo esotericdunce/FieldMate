@@ -14,7 +14,11 @@ from fieldmate.brain.vision import VisualAnalysis
 async def test_brain_process_technical_turn():
     """Verify that canonical Brain processes a technical turn and applies state events."""
 
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_key"}):
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+    }):
         runtime = build_brain_runtime(session_id="test_session_123")
         brain = runtime.brain
 
@@ -25,6 +29,9 @@ async def test_brain_process_technical_turn():
             timed_out=False,
             prefetched=False,
             relevant=True,
+            confidence_gate_triggered=False,
+            clarification_question=None,
+            clarification_context=None,
         )
 
         mock_llm_json = json.dumps(
@@ -77,7 +84,11 @@ async def test_brain_process_technical_turn():
 async def test_brain_process_non_technical_turn():
     """Verify that non-technical chat turns bypass retrieval and state updates."""
 
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_key"}):
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+    }):
         runtime = build_brain_runtime(session_id="test_session_456")
         brain = runtime.brain
 
@@ -105,7 +116,11 @@ async def test_brain_process_non_technical_turn():
 async def test_brain_process_image_bsod_ocr():
     """Verify Judge Scenario 3: Camera snapshot extracts BSOD stop-code via OCR and updates state/retrieval."""
 
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_key"}):
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+    }):
         runtime = build_brain_runtime(session_id="test_session_ocr")
         brain = runtime.brain
 
@@ -122,6 +137,9 @@ async def test_brain_process_image_bsod_ocr():
             timed_out=False,
             prefetched=False,
             relevant=True,
+            confidence_gate_triggered=False,
+            clarification_question=None,
+            clarification_context=None,
         )
 
         mock_llm_json = json.dumps(
@@ -169,7 +187,11 @@ async def test_brain_process_image_bsod_ocr():
 async def test_brain_process_image_contradiction():
     """Verify Judge Scenario 1: User says fan isn't spinning, camera sees fan spinning -> Clarification requested."""
 
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_key"}):
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+    }):
         runtime = build_brain_runtime(session_id="test_session_conflict")
         brain = runtime.brain
 
@@ -186,6 +208,9 @@ async def test_brain_process_image_contradiction():
             timed_out=False,
             prefetched=False,
             relevant=True,
+            confidence_gate_triggered=False,
+            clarification_question=None,
+            clarification_context=None,
         )
 
         mock_llm_json = json.dumps(
@@ -229,7 +254,11 @@ async def test_brain_process_image_contradiction():
 async def test_brain_process_image_motherboard_qled():
     """Verify Judge Scenario 2: User doesn't know problem -> Camera sees ASUS motherboard with CPU Q-LED red."""
 
-    with patch.dict(os.environ, {"GROQ_API_KEY": "fake_key"}):
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+    }):
         runtime = build_brain_runtime(session_id="test_session_qled")
         brain = runtime.brain
 
@@ -246,6 +275,9 @@ async def test_brain_process_image_motherboard_qled():
             timed_out=False,
             prefetched=False,
             relevant=True,
+            confidence_gate_triggered=False,
+            clarification_question=None,
+            clarification_context=None,
         )
 
         mock_llm_json = json.dumps(

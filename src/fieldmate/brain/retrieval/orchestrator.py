@@ -4,6 +4,10 @@ import asyncio
 import time
 from dataclasses import dataclass
 from typing import Any
+import logging
+from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 from fieldmate.brain.qdrant.repository import (
     QdrantMemoryRepository,
@@ -18,13 +22,17 @@ from .context_intelligence import (
     ContextIntelligence,
 )
 from .evidence import (
+    Evidence,
     normalize_evidence,
 )
 from .planner import (
     RetrievalMode,
     RetrievalPlan,
     plan_retrieval,
+    detect_referential,
+    ReferentialSignal,
 )
+from .recent_history import RecentHistoryLookup
 
 
 # ============================================================
@@ -50,6 +58,14 @@ class RetrievalResult:
 
     cached_response: str | None = None
     cached: bool = False
+
+    # Clarification gate.
+    # When a referential query is detected but the top evidence
+    # score is too low, the orchestrator generates a targeted
+    # clarification question instead of returning weak evidence.
+    confidence_gate_triggered: bool = False
+    clarification_question: str | None = None
+    clarification_context: str | None = None
 
 
 # ============================================================
@@ -173,6 +189,19 @@ class RetrievalOrchestrator:
 
         self.semantic_cache = semantic_cache
 
+        self._recent_history = RecentHistoryLookup(
+            repository,
+        )
+
+        # Threshold below which referential queries trigger
+        # clarification instead of returning weak evidence.
+        self._clarification_threshold = 0.70
+
+        # Threshold below which non-referential queries get a
+        # proactive recent-history boost (additional resolution
+        # evidence injected into context).
+        self._recent_history_boost_threshold = 0.55
+
         self._prefetch: dict[
             str,
             _PrefetchEntry,
@@ -239,6 +268,32 @@ class RetrievalOrchestrator:
             limit = 1
 
         # ----------------------------------------------------
+        # REFERENTIAL QUERY DETECTION
+        # ----------------------------------------------------
+
+        referential = detect_referential(normalized_query)
+
+        # ----------------------------------------------------
+        # RECENT HISTORY (for referential queries)
+        # ----------------------------------------------------
+        recent = None
+        if referential.is_referential:
+            recent = await self._recent_history.lookup(
+                owner_id,
+                temporal_window_days=referential.temporal_window_days,
+                topic_hint=normalized_query,
+            )
+
+            # Expand query if referential
+            normalized_query = self._expand_query_with_recent(
+                normalized_query,
+                referential=referential,
+                state=state,
+                recent=recent,
+            )
+
+
+        # ----------------------------------------------------
         # PLAN
         # ----------------------------------------------------
 
@@ -252,6 +307,7 @@ class RetrievalOrchestrator:
             has_fault_context=(
                 fault_code is not None
             ),
+            is_referential=referential.is_referential,
         )
 
         # ----------------------------------------------------
@@ -450,6 +506,75 @@ class RetrievalOrchestrator:
             context
         )
 
+        # ----------------------------------------------------
+        # PROACTIVE RECENT-HISTORY BOOST
+        #
+        # When a non-referential query scores poorly, supplement
+        # the context with the user's recent resolutions. This
+        # gives the LLM enough context to ask "are you referring
+        # to one of these recent issues?" instead of "tell me more."
+        # ----------------------------------------------------
+
+        if (
+            not referential.is_referential
+            and owner_id
+            and context.evidence
+        ):
+            top_raw = self._top_raw_score(context)
+            if top_raw < self._recent_history_boost_threshold:
+                await self._apply_recent_history_boost(
+                    context=context,
+                    owner_id=owner_id,
+                    equipment_model=equipment_model,
+                    equipment_family=equipment_family,
+                    equipment_serial=equipment_serial,
+                )
+
+        # ----------------------------------------------------
+        # CONFIDENCE GATE (REFERENTIAL QUERIES)
+        #
+        # When a referential query is detected but the top
+        # evidence score is too low, generate a clarification
+        # question instead of returning weak evidence.
+        # ----------------------------------------------------
+
+        clarification_question = None
+        clarification_ctx = None
+        confidence_gate_triggered = False
+
+        if (
+            referential.is_referential
+            and not relevant
+            and context.evidence
+        ):
+            top_score = 0.0
+            for e in context.evidence:
+                try:
+                    s = float(getattr(e, "relevance_score", 0.0))
+                    if getattr(e, "retrieval_mode", "") == "hybrid":
+                        s = min(1.0, s * 30.0)
+                    top_score = max(top_score, s)
+                except (TypeError, ValueError):
+                    pass
+
+            if top_score < self._clarification_threshold:
+                clarification_question = self._build_clarification(
+                    original_query=query,
+                    recent_resolutions=recent.resolutions if recent else (),
+                    top_score=top_score,
+                )
+                clarification_ctx = (
+                    f"Referential query '{query}' scored {top_score:.2f} "
+                    f"(threshold={self._clarification_threshold}). "
+                    f"Recent resolutions found: {len(recent.resolutions) if recent else 0}."
+                )
+                confidence_gate_triggered = True
+                logger.info(
+                    ">>> CONFIDENCE GATE TRIGGERED: score=%.2f question=%r",
+                    top_score,
+                    clarification_question[:60] if clarification_question else "",
+                )
+
         if relevant and self.semantic_cache and getattr(self.semantic_cache, "enabled", True):
             if hasattr(self.semantic_cache, "store_background"):
                 self.semantic_cache.store_background(
@@ -492,6 +617,9 @@ class RetrievalOrchestrator:
             plan=plan,
             latency_ms=elapsed,
             relevant=relevant,
+            confidence_gate_triggered=confidence_gate_triggered,
+            clarification_question=clarification_question,
+            clarification_context=clarification_ctx,
         )
 
     # ========================================================
@@ -539,6 +667,108 @@ class RetrievalOrchestrator:
             strongest = max(strongest, score)
 
         return strongest >= threshold
+
+    # ========================================================
+    # PROACTIVE RECENT-HISTORY BOOST
+    # ========================================================
+
+    @staticmethod
+    def _top_raw_score(context: DiagnosticContext) -> float:
+        """Return the highest raw relevance_score in the context."""
+        strongest = 0.0
+        for e in (context.evidence or ()):
+            try:
+                s = float(getattr(e, "relevance_score", 0.0))
+                mode = getattr(e, "retrieval_mode", "")
+                if mode == "hybrid" or s < 0.1:
+                    s = min(1.0, s * 30.0)
+                strongest = max(strongest, s)
+            except (TypeError, ValueError):
+                pass
+        return strongest
+
+    async def _apply_recent_history_boost(
+        self,
+        *,
+        context: DiagnosticContext,
+        owner_id: str,
+        equipment_model: str | None,
+        equipment_family: str | None,
+        equipment_serial: str | None,
+    ) -> None:
+        """
+        Supplement weak retrieval context with recent resolutions.
+
+        This fires for non-referential queries whose top score is
+        below _recent_history_boost_threshold. It does NOT re-search
+        Qdrant with the original query; it fetches recent RESOLUTION
+        memories and merges them as additional evidence.
+        """
+        try:
+            recent = await self._recent_history.lookup(
+                owner_id,
+                temporal_window_days=7,
+            )
+        except Exception:
+            logger.debug("Recent-history boost lookup failed", exc_info=True)
+            return
+
+        if not recent.resolutions:
+            return
+
+        # Deduplicate against existing evidence by memory_id and content.
+        existing_ids = {
+            getattr(e, "memory_id", "") for e in (context.evidence or ())
+        }
+        existing_content = {
+            " ".join(getattr(e, "content", "").strip().lower().split())
+            for e in (context.evidence or ())
+            if getattr(e, "content", "")
+        }
+
+        new_evidence = []
+        for res in recent.resolutions:
+            mid = getattr(res, "memory_id", "")
+            if mid and mid in existing_ids:
+                continue
+            content_norm = " ".join(
+                (getattr(res, "content", "") or "").strip().lower().split()
+            )
+            if content_norm and content_norm in existing_content:
+                continue
+
+            # Tag as a boost-originated evidence item so downstream
+            # scoring can treat it appropriately.
+            boosted = Evidence(
+                evidence_id=f"boost_{mid or uuid4().hex[:8]}",
+                memory_id=mid or None,
+                memory_type="resolution",
+                content=getattr(res, "content", ""),
+                source="recent_history_boost",
+                equipment_model=getattr(res, "equipment_model", None)
+                    or equipment_model,
+                fault_codes=getattr(res, "fault_codes", ()),
+                relevance_score=getattr(res, "relevance_score", 0.5),
+                confidence=getattr(res, "confidence", 0.8),
+                verification_status="verified",
+                provenance="recent_history",
+                relation="neutral",
+                _created_at_ts=getattr(res, "_created_at_ts", 0.0),
+            )
+            new_evidence.append(boosted)
+
+        if new_evidence:
+            # Merge into existing evidence tuple
+            old_evidence = list(context.evidence or ())
+            old_evidence.extend(new_evidence)
+            object.__setattr__(context, "evidence", tuple(old_evidence))
+            logger.info(
+                ">>> RECENT-HISTORY BOOST: added %d resolutions "
+                "(top_raw=%.2f, owner=%s)",
+                len(new_evidence),
+                self._top_raw_score(context),
+                owner_id,
+            )
 
     # ========================================================
     # CONTEXT CONSTRUCTION
@@ -666,6 +896,8 @@ class RetrievalOrchestrator:
         if limit < 1:
             limit = 1
 
+        referential = detect_referential(normalized_query)
+
         plan = plan_retrieval(
             normalized_query,
             has_equipment_context=(
@@ -676,6 +908,7 @@ class RetrievalOrchestrator:
             has_fault_context=(
                 fault_code is not None
             ),
+            is_referential=referential.is_referential,
         )
 
         query_filter = (
@@ -1014,6 +1247,101 @@ class RetrievalOrchestrator:
     # ========================================================
     # EXECUTION
     # ========================================================
+
+
+    # ========================================================
+    # QUERY EXPANSION (REFERENTIAL)
+    # ========================================================
+
+    # ========================================================
+    # CLARIFICATION QUESTION BUILDER
+    # ========================================================
+
+    @staticmethod
+    def _build_clarification(
+        *,
+        original_query: str,
+        recent_resolutions: tuple,
+        top_score: float,
+    ) -> str:
+        """
+        Build a targeted clarification question when the
+        confidence gate triggers.
+
+        Instead of "tell me more", we reference what we found
+        (if anything) to help the user disambiguate.
+        """
+        if recent_resolutions:
+            # We found some resolutions but couldn't match confidently.
+            topics = []
+            for res in recent_resolutions[:2]:
+                content = getattr(res, "content", "") or ""
+                if content:
+                    # Extract the key part after "Confirmed resolution for X:"
+                    if ":" in content:
+                        topics.append(content.split(":", 1)[1].strip()[:80])
+                    else:
+                        topics.append(content[:80])
+
+            if topics:
+                topic_text = " or ".join(topics)
+                return (
+                    f"I found a previous case involving {topic_text}. "
+                    f"Is that what you're referring to, or is this a different issue?"
+                )
+
+        # No recent resolutions found — generic but helpful.
+        return (
+            "Can you tell me a bit more about what you're referring to? "
+            "For example, the machine model or any error codes you remember."
+        )
+
+    def _expand_query_with_recent(
+        self,
+        query: str,
+        *,
+        referential: ReferentialSignal,
+        state: DiagnosticState | None,
+        recent: Any,
+    ) -> str:
+        """
+        Expand a referential query using recent history and
+        diagnostic state.
+
+        "the driver issue I had a few days back"
+        -> "Intel Graphics driver update on Dell XPS 15
+           [recent resolutions: ...]"
+        """
+        if not referential.is_referential or recent is None:
+            return query
+
+        # Build expansion parts
+        expansion_parts: list[str] = []
+
+        # Recent resolution topics (highest value)
+        if recent.resolutions:
+            for res in recent.resolutions[:2]:
+                if res.content:
+                    expansion_parts.append(res.content)
+
+        # Diagnostic state equipment context
+        if state and state.equipment:
+            equip = state.equipment
+            if equip.model:
+                expansion_parts.append(f"equipment:{equip.model}")
+            if equip.system:
+                expansion_parts.append(f"system:{equip.system}")
+
+        # Recent queries (lower value, but provides topic signal)
+        if recent.recent_queries:
+            expansion_parts.append(recent.recent_queries[0])
+
+        # Combine
+        if expansion_parts:
+            expanded = f"{query} [{'; '.join(expansion_parts)}]"
+            return expanded
+
+        return query
 
     async def _execute(
         self,

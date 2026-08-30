@@ -84,6 +84,8 @@ class EventType(str, Enum):
 
     USER_MESSAGE = "user_message"
 
+    ASSISTANT_MESSAGE = "assistant_message"
+
     EQUIPMENT_IDENTIFIED = "equipment_identified"
 
     FAULT_IDENTIFIED = "fault_identified"
@@ -112,6 +114,8 @@ class EventType(str, Enum):
 
     RESOLUTION_CONFIRMED = "resolution_confirmed"
 
+    CLARIFICATION_ASKED = "clarification_asked"
+
     CASE_CLOSED = "case_closed"
 
 
@@ -123,12 +127,17 @@ class EventType(str, Enum):
 class VisualObservationPayload:
     """
     Structured payload for VISUAL_OBSERVATION_RECORDED events.
+
+    Mirrors the VisionEngine's VisualAnalysis output plus the
+    contradiction channel consumed by the StateEngine handler.
     """
     visual_facts: list[str] = field(default_factory=list)
     hardware_identifiers: dict[str, str] = field(default_factory=dict)
     ocr_text: str | None = None
+    uncertain_observations: list[str] = field(default_factory=list)
+    suggested_camera_angle: str | None = None
     contradictions: list[str] = field(default_factory=list)
-    confidence: float = 1.0
+    confidence: float = 0.8
     source: str = "camera_vision"
 
 

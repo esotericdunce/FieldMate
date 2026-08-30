@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import Any
 
 from qdrant_client import models
 
@@ -16,9 +15,6 @@ from fieldmate.brain.retrieval.context import (
     RetrievedMemory,
 )
 from fieldmate.brain.retrieval.evidence import Evidence
-
-from dataclasses import dataclass
-from typing import Any, NamedTuple
 
 
 @dataclass
@@ -494,10 +490,6 @@ class QdrantSemanticCache:
                 self._memory_cache.popitem(last=False)
 
             return hit_obj
-
-        except Exception as exc:
-            logger.warning("Semantic cache lookup failed (falling through): %s", exc)
-            return None
 
         except Exception as exc:
             logger.warning("Semantic cache lookup failed (falling through): %s", exc)

@@ -16,6 +16,8 @@ from .orchestrator import (
 )
 
 from .planner import (
+    detect_referential,
+    ReferentialSignal,
     RetrievalMode,
     RetrievalPlan,
     plan_retrieval,
@@ -28,6 +30,8 @@ from .stabilizer import (
     extract_entities,
     normalize_transcript,
 )
+
+from .recent_history import RecentHistoryLookup
 
 from .semantic_cache import (
     QdrantSemanticCache,
@@ -45,10 +49,13 @@ __all__ = [
     "RetrievalMode",
     "RetrievalPlan",
     "plan_retrieval",
+    "detect_referential",
+    "ReferentialSignal",
     "ExtractedEntities",
     "QueryStabilizer",
     "StabilizationResult",
     "extract_entities",
     "normalize_transcript",
+    "RecentHistoryLookup",
     "QdrantSemanticCache",
 ]

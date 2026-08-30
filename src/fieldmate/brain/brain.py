@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import logging
 
-from fieldmate.brain.memory.manager import MemoryManager
 from fieldmate.brain.memory.models import (
     MemoryRecord,
     MemoryStatus,
@@ -21,10 +20,14 @@ from fieldmate.brain.retrieval.evidence import Evidence
 from fieldmate.brain.retrieval.orchestrator import (
     RetrievalOrchestrator,
 )
-from fieldmate.brain.state.engine import StateEngine
+from fieldmate.brain.state.engine import (
+    StateEngine,
+    StateTransitionError,
+)
 from fieldmate.brain.state.events import (
     DomainEvent,
     EventType,
+    VisualObservationPayload,
 )
 from fieldmate.brain.vision import VisionEngine
 
@@ -62,7 +65,6 @@ class Brain:
 
     state: StateEngine
     retrieval: RetrievalOrchestrator
-    memory: MemoryManager
     reasoning: ReasoningManager
     vision: VisionEngine
 
@@ -106,6 +108,28 @@ class Brain:
         generation = self.state.current_generation_id + 1
 
         # =====================================================
+        # STALE GENERATION GUARD (PRE-STATE-MUTATION)
+        # =====================================================
+        # A concurrent newer turn may have advanced the generation
+        # between the reads above and here. Never mutate canonical
+        # state for a turn that is already stale.
+        # =====================================================
+
+        if generation <= self.state.current_generation_id:
+            return BrainResult(
+                response="",
+                decision=None,
+                context=DiagnosticContext(),
+                retrieved=False,
+                prefetched=False,
+                timed_out=False,
+                retrieval_latency_ms=0.0,
+                reasoning_latency_ms=0.0,
+                turn=turn,
+                generation=generation,
+            )
+
+        # =====================================================
         # RECORD USER MESSAGE
         # =====================================================
 
@@ -134,6 +158,12 @@ class Brain:
                 generation=generation,
             )
 
+            self._record_assistant_message(
+                decision.response,
+                turn=turn,
+                generation=generation,
+            )
+
             return BrainResult(
                 response=decision.response,
                 decision=decision,
@@ -148,19 +178,59 @@ class Brain:
             )
 
         # =====================================================
+        # CLARIFICATION RESPONSE ENRICHMENT
+        # =====================================================
+        # If the previous turn asked a clarification question,
+        # enrich the user's response with the pending context
+        # so retrieval can match more effectively.
+        # =====================================================
+
+        effective_query = user_input
+        if self.state.session.diagnostic.awaiting_clarification:
+            # Auto-clear stale clarification state (5 min timeout)
+            _clar_timeout = 300  # seconds
+            _asked_at = self.state.session.diagnostic.clarification_asked_at
+            if _asked_at is not None:
+                from datetime import datetime, timezone
+                _age = (datetime.now(timezone.utc) - _asked_at).total_seconds()
+                if _age > _clar_timeout:
+                    logger.info(
+                        ">>> CLARIFICATION TIMEOUT (%.0fs > %ds) — auto-clearing",
+                        _age, _clar_timeout,
+                    )
+                    self.state.session.diagnostic.awaiting_clarification = False
+                    self.state.session.diagnostic.pending_clarification_context = None
+                    self.state.session.diagnostic.clarification_asked_at = None
+                elif self.state.session.diagnostic.pending_clarification_context:
+                    pending_ctx = self.state.session.diagnostic.pending_clarification_context
+                    effective_query = f"{user_input} [{pending_ctx}]"
+                    # Clear the clarification state
+                    self.state.session.diagnostic.awaiting_clarification = False
+                    self.state.session.diagnostic.pending_clarification_context = None
+                    self.state.session.diagnostic.clarification_asked_at = None
+            elif self.state.session.diagnostic.pending_clarification_context:
+                pending_ctx = self.state.session.diagnostic.pending_clarification_context
+                effective_query = f"{user_input} [{pending_ctx}]"
+                self.state.session.diagnostic.awaiting_clarification = False
+                self.state.session.diagnostic.pending_clarification_context = None
+
+        # =====================================================
         # RETRIEVAL
         # =====================================================
 
         context = DiagnosticContext()
         retrieval_result = None
 
+        # Hoisted above the retrieval_enabled branch so downstream
+        # cache-store logic can never hit an UnboundLocalError when
+        # retrieval is disabled.
+        diagnostic = self.state.session.diagnostic
+        equipment = diagnostic.equipment
+
         if self.retrieval_enabled:
 
-            diagnostic = self.state.session.diagnostic
-            equipment = diagnostic.equipment
-
             retrieval_result = await self.retrieval.retrieve(
-                user_input,
+                effective_query,
                 equipment_model=equipment.model,
                 equipment_family=equipment.equipment_family,
                 equipment_serial=equipment.serial_number,
@@ -173,11 +243,70 @@ class Brain:
                     else None
                 ),
                 owner_id=self.state.session.owner_id,
+                state=diagnostic,
                 limit=8,
             )
 
             context = self._convert_retrieval_context(
                 retrieval_result
+            )
+
+        # =====================================================
+        # CONFIDENCE GATE: CLARIFICATION
+        # =====================================================
+        # When the retrieval confidence gate triggers for a
+        # referential query, return a targeted clarification
+        # question instead of proceeding to LLM reasoning with
+        # weak evidence.
+        # =====================================================
+
+        if (
+            retrieval_result is not None
+            and getattr(retrieval_result, "confidence_gate_triggered", False)
+            and getattr(retrieval_result, "clarification_question", None)
+        ):
+            clarification_q = retrieval_result.clarification_question
+            clarification_ctx = getattr(retrieval_result, "clarification_context", None)
+
+            try:
+                self.state.apply(
+                    DomainEvent(
+                        session_id=self.state.session.session_id,
+                        event_type=EventType.CLARIFICATION_ASKED,
+                        payload={
+                            "question": clarification_q,
+                            "context": clarification_ctx,
+                        },
+                        turn_id=turn,
+                        generation_id=generation,
+                        source="brain_retrieval",
+                    )
+                )
+            except StateTransitionError:
+                logger.debug(
+                    "Skipped CLARIFICATION_ASKED for stale turn=%s",
+                    turn,
+                )
+
+            self._record_assistant_message(
+                clarification_q,
+                turn=turn,
+                generation=generation,
+            )
+
+            return BrainResult(
+                response=clarification_q,
+                decision=None,
+                context=context,
+                retrieved=True,
+                prefetched=False,
+                timed_out=False,
+                retrieval_latency_ms=float(
+                    getattr(retrieval_result, "latency_ms", 0.0)
+                ),
+                reasoning_latency_ms=0.0,
+                turn=turn,
+                generation=generation,
             )
 
         # =====================================================
@@ -272,26 +401,35 @@ class Brain:
             generation=generation,
         )
 
+        self._record_assistant_message(
+            decision.response,
+            turn=turn,
+            generation=generation,
+        )
+
         # Store response in semantic cache for future hits
         if self.retrieval and getattr(self.retrieval, "semantic_cache", None):
-            if hasattr(self.retrieval.semantic_cache, "store_background"):
-                self.retrieval.semantic_cache.store_background(
-                    user_input,
-                    context,
-                    response_text=decision.response,
-                    owner_id=self.state.session.owner_id,
-                    equipment_model=equipment.model,
-                    equipment_family=equipment.equipment_family,
-                    equipment_serial=equipment.serial_number,
-                    system=equipment.system,
-                    subsystem=equipment.subsystem,
-                    component=equipment.component,
-                    fault_code=(
-                        diagnostic.fault_codes[-1]
-                        if diagnostic.fault_codes
-                        else None
-                    ),
-                )
+            try:
+                if hasattr(self.retrieval.semantic_cache, "store_background"):
+                    self.retrieval.semantic_cache.store_background(
+                        user_input,
+                        context,
+                        response_text=decision.response,
+                        owner_id=self.state.session.owner_id,
+                        equipment_model=equipment.model,
+                        equipment_family=equipment.equipment_family,
+                        equipment_serial=equipment.serial_number,
+                        system=equipment.system,
+                        subsystem=equipment.subsystem,
+                        component=equipment.component,
+                        fault_code=(
+                            diagnostic.fault_codes[-1]
+                            if diagnostic.fault_codes
+                            else None
+                        ),
+                    )
+            except Exception:
+                logger.debug("Semantic cache store failed", exc_info=True)
 
         return BrainResult(
             response=decision.response,
@@ -328,10 +466,6 @@ class Brain:
     # MULTIMODAL VISION TURN
     # =========================================================
 
-    # =========================================================
-    # MULTIMODAL VISION TURN
-    # =========================================================
-
     async def process_image(
         self,
         image_bytes: bytes,
@@ -342,6 +476,27 @@ class Brain:
         """
         turn = self.state.current_turn_id + 1
         generation = self.state.current_generation_id + 1
+
+        # =====================================================
+        # STALE GENERATION GUARD (PRE-STATE-MUTATION)
+        # =====================================================
+        # Same guard as process(): a concurrent newer turn may
+        # have advanced the generation between the reads above.
+        # =====================================================
+
+        if generation <= self.state.current_generation_id:
+            return BrainResult(
+                response="",
+                decision=None,
+                context=DiagnosticContext(),
+                retrieved=False,
+                prefetched=False,
+                timed_out=False,
+                retrieval_latency_ms=0.0,
+                reasoning_latency_ms=0.0,
+                turn=turn,
+                generation=generation,
+            )
 
         if user_utterance:
             self.state.apply(
@@ -362,17 +517,21 @@ class Brain:
         )
 
         # 1. Record structured visual observations with camera_vision provenance
+        visual_payload = asdict(
+            VisualObservationPayload(
+                visual_facts=list(analysis.visual_facts),
+                hardware_identifiers=dict(analysis.hardware_identifiers),
+                ocr_text=analysis.ocr_text,
+                uncertain_observations=list(analysis.uncertain_observations),
+                suggested_camera_angle=analysis.suggested_camera_angle,
+            )
+        )
+
         self.state.apply(
             DomainEvent(
                 session_id=self.state.session.session_id,
                 event_type=EventType.VISUAL_OBSERVATION_RECORDED,
-                payload={
-                    "visual_facts": analysis.visual_facts,
-                    "hardware_identifiers": analysis.hardware_identifiers,
-                    "ocr_text": analysis.ocr_text,
-                    "uncertain_observations": analysis.uncertain_observations,
-                    "suggested_camera_angle": analysis.suggested_camera_angle,
-                },
+                payload=visual_payload,
                 turn_id=turn,
                 generation_id=generation,
                 source="brain_vision",
@@ -470,6 +629,7 @@ class Brain:
                     else None
                 ),
                 owner_id=self.state.session.owner_id,
+                state=diagnostic,
                 limit=8,
             )
 
@@ -504,11 +664,11 @@ class Brain:
             generation=generation,
         )
 
-        if decision.resolution_confirmed:
-            await self._extract_and_save_resolution(
-                turn=turn,
-                generation=generation,
-            )
+        self._record_assistant_message(
+            decision.response,
+            turn=turn,
+            generation=generation,
+        )
 
         return BrainResult(
             response=decision.response,
@@ -524,41 +684,46 @@ class Brain:
         )
 
     # =========================================================
-    # SPECULATIVE RETRIEVAL
+    # CONVERSATION BOOKKEEPING
     # =========================================================
 
-    async def speculate(
+    def _record_assistant_message(
         self,
-        partial_transcript: str,
+        response: str,
+        *,
+        turn: int,
+        generation: int,
     ) -> None:
         """
-        Called while the technician is still speaking.
+        Best-effort recording of the assistant's own response so
+        multi-turn context assembly sees both sides of the dialogue.
 
-        Prefetch is speculative and must never mutate state.
+        Conversation history is contextual, not canonical diagnostic
+        state: a stale-generation race must never crash a turn that
+        already produced a valid response.
         """
 
-        if not self.retrieval_enabled:
+        if not response or not response.strip():
             return
 
-        partial_transcript = partial_transcript.strip()
-
-        if not partial_transcript:
-            return
-
-        diagnostic = self.state.session.diagnostic
-        equipment = diagnostic.equipment
-
-        await self.retrieval.prefetch(
-            partial_transcript,
-            equipment_model=equipment.model,
-            equipment_family=equipment.equipment_family,
-            equipment_serial=equipment.serial_number,
-            fault_code=(
-                diagnostic.fault_codes[-1]
-                if diagnostic.fault_codes
-                else None
-            ),
-        )
+        try:
+            self.state.apply(
+                DomainEvent(
+                    session_id=self.state.session.session_id,
+                    event_type=EventType.ASSISTANT_MESSAGE,
+                    payload={"message": response.strip()},
+                    turn_id=turn,
+                    generation_id=generation,
+                    source="brain",
+                )
+            )
+        except StateTransitionError:
+            logger.debug(
+                "Skipped assistant-message recording for "
+                "stale turn=%s generation=%s",
+                turn,
+                generation,
+            )
 
     # =========================================================
     # PROMPT STATE
@@ -706,17 +871,26 @@ class Brain:
         # -----------------------------------------------------
 
         if decision.hypothesis:
+            confidence = (
+                decision.confidence
+                if decision.confidence is not None
+                else 0.5
+            )
+
+            # Promote high-confidence hypotheses to LIKELY so the
+            # engine tracks them as current_hypothesis.
+            hypothesis_status = (
+                "likely" if confidence >= 0.7 else "possible"
+            )
+
             self.state.apply(
                 DomainEvent(
                     session_id=session_id,
                     event_type=EventType.HYPOTHESIS_CREATED,
                     payload={
                         "description": decision.hypothesis,
-                        "confidence": (
-                            decision.confidence
-                            if decision.confidence is not None
-                            else 0.5
-                        ),
+                        "confidence": confidence,
+                        "status": hypothesis_status,
                     },
                     turn_id=turn,
                     generation_id=generation,
@@ -782,9 +956,8 @@ class Brain:
 
             # Persist confirmed case resolution to Qdrant memory
             if hasattr(self.retrieval, "repository") and self.retrieval.repository:
+                equipment = self.state.session.diagnostic.equipment
                 try:
-                    import asyncio
-                    equipment = self.state.session.diagnostic.equipment
                     res_content = (
                         f"Confirmed resolution for {equipment.model or 'PC'}: "
                         f"{decision.resolution_confirmed}"
@@ -814,7 +987,10 @@ class Brain:
                     if self.retrieval and getattr(self.retrieval, "semantic_cache", None):
                         await self.retrieval.semantic_cache.invalidate_owner(self.state.session.owner_id)
                 except Exception:
-                    pass
+                    logger.warning(
+                        "Failed to persist confirmed resolution to Qdrant",
+                        exc_info=True,
+                    )
 
         # -----------------------------------------------------
         # EXPLICIT STATE UPDATES
@@ -1050,7 +1226,10 @@ class Brain:
                 )
             ).lower()
 
-            if memory_type == "procedure":
+            if memory_type in {
+                "procedure",
+                "procedural",
+            }:
                 procedures.append(evidence)
 
             elif memory_type in {
@@ -1104,12 +1283,6 @@ class Brain:
                 "unknown",
             )
         )
-
-        if hasattr(
-            memory_type,
-            "value",
-        ):
-            memory_type = memory_type.value
 
         fault_codes = getattr(
             memory,

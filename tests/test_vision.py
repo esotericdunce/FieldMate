@@ -2,12 +2,12 @@ import pytest
 import io
 import os
 import sys
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from fieldmate.brain.vision import VisionEngine, VisualAnalysis, detect_image_mime
-from fieldmate.brain.models import BrainResult, DiagnosticDecision
+from fieldmate.brain.models import BrainResult, DiagnosticContext, DiagnosticDecision
 from fieldmate.brain.runtime import build_brain_runtime
 from main import app
 
@@ -82,7 +82,13 @@ async def test_vision_engine_empty_image():
 
 @pytest.mark.asyncio
 async def test_brain_process_image_end_to_end():
-    runtime = build_brain_runtime(session_id="test_vision_room")
+    with patch.dict(os.environ, {
+        "GROQ_API_KEY": "fake_key",
+        "QDRANT_URL": "https://qdrant.example",
+        "QDRANT_API_KEY": "dummy_key",
+        "FIELDMATE_SEMANTIC_CACHE_ENABLED": "false",
+    }):
+        runtime = build_brain_runtime(session_id="test_vision_room")
     runtime.brain.retrieval_enabled = False
     
     vision_mock = MagicMock()
@@ -131,20 +137,62 @@ async def test_brain_process_image_end_to_end():
 
 
 def test_fastapi_inspect_endpoint():
-    client = TestClient(app)
-    fake_img = io.BytesIO(b"\xff\xd8\xff\xe0\x00\x10JFIFfakeimagecontent")
-    
-    response = client.post(
-        "/api/inspect",
-        files={"image": ("test.jpg", fake_img, "image/jpeg")},
-        data={"session_id": "test_endpoint_room", "user_utterance": "Help diagnose"}
+    """The /api/inspect endpoint returns decision fields from the runtime.
+
+    Hermetic: the runtime factory is replaced with a stub so no live
+    Qdrant/Groq credentials are needed.
+    """
+    import main as main_module
+
+    fake_decision = DiagnosticDecision(
+        response="Visual inspection complete.",
+        hypothesis="Possible thermal issue",
+        confidence=0.6,
+        next_action="Check heatsink seating",
     )
-    
+    fake_result = BrainResult(
+        response=fake_decision.response,
+        decision=fake_decision,
+        context=DiagnosticContext(),
+        retrieved=False,
+        prefetched=False,
+        timed_out=False,
+        retrieval_latency_ms=0.0,
+        reasoning_latency_ms=1.0,
+        turn=1,
+        generation=1,
+    )
+
+    class FakeBrain:
+        async def process_image(self, image_bytes, user_utterance=None):
+            return fake_result
+
+    class FakeRuntime:
+        brain = FakeBrain()
+
+        async def ensure_ready(self):
+            return None
+
+        async def close(self):
+            return None
+
+    with patch.object(main_module, "build_brain_runtime", lambda **kwargs: FakeRuntime()):
+        client = TestClient(main_module.app)
+        fake_img = io.BytesIO(b"\xff\xd8\xff\xe0\x00\x10JFIFfakeimagecontent")
+
+        response = client.post(
+            "/api/inspect",
+            files={"image": ("test.jpg", fake_img, "image/jpeg")},
+            data={"session_id": "test_endpoint_room", "user_utterance": "Help diagnose"},
+        )
+
+    main_module.active_runtimes.clear()
+
     assert response.status_code == 200
     data = response.json()
-    assert "response" in data
-    assert "hypothesis" in data
-    assert "confidence" in data
-    assert "next_action" in data
+    assert data["response"] == "Visual inspection complete."
+    assert data["hypothesis"] == "Possible thermal issue"
+    assert data["confidence"] == 0.6
+    assert data["next_action"] == "Check heatsink seating"
 
 
