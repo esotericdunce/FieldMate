@@ -84,6 +84,7 @@ class RecentHistoryLookup:
             return RecentHistoryResult(
                 resolutions=(),
                 recent_queries=(),
+                recent_utterances=(),
                 equipment_context={},
                 query_expansion="",
             )

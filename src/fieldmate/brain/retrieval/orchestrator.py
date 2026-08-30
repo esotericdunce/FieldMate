@@ -1343,6 +1343,11 @@ class RetrievalOrchestrator:
         if recent.recent_queries:
             expansion_parts.append(recent.recent_queries[0])
 
+        # Recent user utterances (conversation context)
+        if getattr(recent, "recent_utterances", ()):
+            for u in recent.recent_utterances[:2]:
+                expansion_parts.append(f"user said: {u}")
+
         # Combine
         if expansion_parts:
             expanded = f"{query} [{'; '.join(expansion_parts)}]"

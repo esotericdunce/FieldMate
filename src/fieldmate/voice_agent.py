@@ -2112,22 +2112,6 @@ async def entrypoint(
                 transcript
             )
 
-            # Store utterance in conversation-history index
-            # for future referential query enrichment.
-            try:
-                if brain.retrieval and hasattr(brain.retrieval, '_recent_history'):
-                    _conv_task = asyncio.create_task(
-                        brain.retrieval._recent_history.store_utterance(
-                            owner_id=user_identity,
-                            text=transcript,
-                            role="user",
-                        )
-                    )
-                    prefetch_tasks.add(_conv_task)
-                    _conv_task.add_done_callback(prefetch_tasks.discard)
-            except Exception:
-                pass
-
             try:
 
                 # ------------------------------------------------
@@ -2220,6 +2204,24 @@ async def entrypoint(
                         except Exception:
                             logger.exception(">>> CLARIFICATION SPEECH FAILED")
                     return
+
+                # Store utterance in conversation-history index
+                # for future referential query enrichment.
+                # Only store for normal turns, not clarification responses
+                # (which are handled by the canonical brain path).
+                try:
+                    if brain.retrieval and hasattr(brain.retrieval, '_recent_history'):
+                        _conv_task = asyncio.create_task(
+                            brain.retrieval._recent_history.store_utterance(
+                                owner_id=user_identity,
+                                text=transcript,
+                                role="user",
+                            )
+                        )
+                        prefetch_tasks.add(_conv_task)
+                        _conv_task.add_done_callback(prefetch_tasks.discard)
+                except Exception:
+                    pass
 
                 response_parts: list[str] = []
 
