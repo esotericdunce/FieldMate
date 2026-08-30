@@ -1830,6 +1830,7 @@ async def entrypoint(
             repository.ensure_collection(),
             semantic_cache.ensure_collection(),
             brain.warm(),
+            retrieval._recent_history.ensure_conversation_history_collection(),
         )
         logger.info(
             ">>> QDRANT + GROQ READY %.1f ms",
@@ -2110,6 +2111,22 @@ async def entrypoint(
             history.add_user(
                 transcript
             )
+
+            # Store utterance in conversation-history index
+            # for future referential query enrichment.
+            try:
+                if brain.retrieval and hasattr(brain.retrieval, '_recent_history'):
+                    _conv_task = asyncio.create_task(
+                        brain.retrieval._recent_history.store_utterance(
+                            owner_id=user_identity,
+                            text=transcript,
+                            role="user",
+                        )
+                    )
+                    prefetch_tasks.add(_conv_task)
+                    _conv_task.add_done_callback(prefetch_tasks.discard)
+            except Exception:
+                pass
 
             try:
 

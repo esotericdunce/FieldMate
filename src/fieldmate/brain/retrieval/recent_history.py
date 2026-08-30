@@ -15,6 +15,8 @@ from typing import Any
 
 from qdrant_client import models
 
+from uuid import uuid4
+
 from fieldmate.brain.qdrant.repository import QdrantMemoryRepository
 from fieldmate.brain.retrieval.evidence import Evidence, normalize_evidence
 
@@ -32,6 +34,7 @@ class RecentHistoryResult:
 
     resolutions: tuple[Evidence, ...]
     recent_queries: tuple[str, ...]
+    recent_utterances: tuple[str, ...]
     equipment_context: dict[str, str | None]
     query_expansion: str
 
@@ -101,8 +104,15 @@ class RecentHistoryLookup:
         # Extract equipment context from most recent memory
         equipment = self._extract_equipment(resolutions)
 
+        # Search for recent utterances
+        recent_utterances = await self._search_recent_utterances(
+            owner_id, min_created
+        )
+
         # Build query expansion from recent context
-        expansion = self._build_expansion(resolutions, recent_queries)
+        expansion = self._build_expansion(
+            resolutions, recent_queries, recent_utterances
+        )
 
         logger.info(
             ">>> RECENT HISTORY: owner=%s window=%dd "
@@ -117,6 +127,7 @@ class RecentHistoryLookup:
         return RecentHistoryResult(
             resolutions=resolutions,
             recent_queries=recent_queries,
+            recent_utterances=recent_utterances,
             equipment_context=equipment,
             query_expansion=expansion,
         )
@@ -263,10 +274,102 @@ class RecentHistoryLookup:
                 pass
         return 0.0
 
+    async def store_utterance(
+        self,
+        owner_id: str,
+        text: str,
+        role: str = "user",
+    ) -> None:
+        """Store a conversation utterance for future retrieval."""
+        if not owner_id or not text or not text.strip():
+            return
+        try:
+            from qdrant_client import models as qm
+            import time as _time
+            point_id = str(uuid.uuid4())
+            payload = {
+                "owner_id": owner_id,
+                "text": text.strip(),
+                "role": role,
+                "created_at": int(_time.time()),
+            }
+            await self.repository.client.upsert(
+                collection_name="fieldmate_conversation_history",
+                points=[
+                    qm.PointStruct(id=point_id, payload=payload, vector={})
+                ],
+            )
+        except Exception:
+            logger.debug("Failed to store utterance", exc_info=True)
+
+    async def _search_recent_utterances(
+        self, owner_id: str, min_created: int
+    ) -> tuple[str, ...]:
+        """Search for recent user utterances by this owner."""
+        try:
+            from qdrant_client import models as qm
+            filter_cond = qm.Filter(
+                must=[
+                    qm.FieldCondition(
+                        key="owner_id",
+                        match=qm.MatchValue(value=owner_id),
+                    ),
+                ]
+            )
+            result = await self.repository.client.query_points(
+                collection_name="fieldmate_conversation_history",
+                query=qm.Document(
+                    text="recent conversation",
+                    model=self.repository.config.dense_model,
+                ),
+                using=self.repository.config.dense_vector_name,
+                query_filter=filter_cond,
+                limit=self.max_results,
+                with_payload=qm.PayloadSelectorInclude(
+                    include=["text", "role", "created_at"]
+                ),
+            )
+            utterances: list[str] = []
+            for point in (result.points or []):
+                if not point.payload:
+                    continue
+                created = RecentHistoryLookup._parse_created_at(
+                    point.payload.get("created_at", 0)
+                )
+                if created >= min_created:
+                    role = point.payload.get("role", "user")
+                    text = point.payload.get("text", "")
+                    if text and role == "user":
+                        utterances.append(text)
+            return tuple(utterances)
+        except Exception as exc:
+            logger.debug("Recent utterance search failed: %s", exc)
+            return ()
+
+    async def ensure_conversation_history_collection(self) -> None:
+        """Create the conversation history collection if it doesn't exist."""
+        try:
+            from qdrant_client import models as qm
+            collections = await self.repository.client.get_collections()
+            names = [c.name for c in (collections.collections or [])]
+            if "fieldmate_conversation_history" not in names:
+                await self.repository.client.create_collection(
+                    collection_name="fieldmate_conversation_history",
+                    vectors_config={
+                        self.repository.config.dense_vector_name: qm.VectorParams(
+                            size=self.repository.config.dense_vector_size,
+                            distance=qm.Distance.COSINE,
+                        )
+                    },
+                )
+        except Exception:
+            logger.debug("Failed to create conversation_history collection", exc_info=True)
+
     def _build_expansion(
         self,
         resolutions: tuple[Evidence, ...],
         recent_queries: tuple[str, ...],
+        recent_utterances: tuple[str, ...] = (),
     ) -> str:
         """
         Build a query expansion string from recent context.
@@ -289,5 +392,10 @@ class RecentHistoryLookup:
         # Add recent query topics (lower value, but provides signal)
         for q in recent_queries[:2]:
             parts.append(q)
+
+        # Add recent user utterances (lowest value, but provides
+        # conversation context that pure resolution search misses)
+        for u in recent_utterances[:3]:
+            parts.append(f"user said: {u}")
 
         return " | ".join(parts) if parts else ""

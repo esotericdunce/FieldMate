@@ -1319,8 +1319,15 @@ class RetrievalOrchestrator:
         expansion_parts: list[str] = []
 
         # Recent resolution topics (highest value)
+        # Use the most relevant resolutions, not just the most recent.
+        # Sort by relevance_score descending to prioritize best matches.
         if recent.resolutions:
-            for res in recent.resolutions[:2]:
+            sorted_res = sorted(
+                recent.resolutions,
+                key=lambda r: getattr(r, "relevance_score", 0.0),
+                reverse=True,
+            )
+            for res in sorted_res[:2]:
                 if res.content:
                     expansion_parts.append(res.content)
 
