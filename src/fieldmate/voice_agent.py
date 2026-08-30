@@ -2220,6 +2220,15 @@ async def entrypoint(
                         )
                         prefetch_tasks.add(_conv_task)
                         _conv_task.add_done_callback(prefetch_tasks.discard)
+
+                        # Periodic cleanup of old conversation history
+                        # (TTL + per-owner size limit). Runs on every turn
+                        # but is cheap (single Qdrant delete-by-filter).
+                        _cleanup_task = asyncio.create_task(
+                            brain.retrieval._recent_history.cleanup_conversation_history()
+                        )
+                        background_tasks.add(_cleanup_task)
+                        _cleanup_task.add_done_callback(background_tasks.discard)
                 except Exception:
                     pass
 

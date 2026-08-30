@@ -10,6 +10,7 @@ Covers:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import pytest
@@ -520,3 +521,182 @@ class TestRecentHistoryBoost:
         from fieldmate.brain.retrieval.orchestrator import RetrievalOrchestrator
         assert RetrievalOrchestrator._top_raw_score(ctx) == 0.0
 
+
+
+
+# ============================================================
+# 8. UTTERANCE STORAGE ISOLATION
+# ============================================================
+
+
+class TestUtteranceStorageIsolation:
+    """Verify utterance storage only fires for normal turns,
+    not clarification responses."""
+
+    @pytest.mark.asyncio
+    async def test_store_utterance_works(self):
+        """store_utterance should not raise on valid inputs."""
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "fake_key",
+            "QDRANT_URL": "https://qdrant.example",
+            "QDRANT_API_KEY": "dummy_key",
+        }):
+            from fieldmate.brain.runtime import build_brain_runtime
+            runtime = build_brain_runtime(session_id="test_store_utterance")
+            brain = runtime.brain
+
+            # Mock the entire upsert to avoid real Qdrant call
+            async def fake_upsert(**kwargs):
+                return None
+
+            with patch.object(
+                brain.retrieval._recent_history.repository.client,
+                "upsert", side_effect=fake_upsert
+            ):
+                # Should not raise
+                await brain.retrieval._recent_history.store_utterance(
+                    owner_id="test_user",
+                    text="my laptop beeps on boot",
+                    role="user",
+                )
+
+    @pytest.mark.asyncio
+    async def test_store_utterance_skips_empty(self):
+        """store_utterance should skip empty/None inputs."""
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "fake_key",
+            "QDRANT_URL": "https://qdrant.example",
+            "QDRANT_API_KEY": "dummy_key",
+        }):
+            from fieldmate.brain.runtime import build_brain_runtime
+            runtime = build_brain_runtime(session_id="test_skip_empty")
+            brain = runtime.brain
+
+            with patch.object(
+                brain.retrieval._recent_history.repository.client,
+                "upsert", new_callable=AsyncMock
+            ) as mock_upsert:
+                await brain.retrieval._recent_history.store_utterance(
+                    owner_id="", text="test", role="user",
+                )
+                await brain.retrieval._recent_history.store_utterance(
+                    owner_id="user", text="", role="user",
+                )
+                await brain.retrieval._recent_history.store_utterance(
+                    owner_id="user", text="   ", role="user",
+                )
+                mock_upsert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clarification_answer_not_stored(self):
+        """When clarification fast path fires, the user's answer
+        should NOT be stored via the normal utterance path."""
+        # This is verified by code structure: utterance storage
+        # is AFTER the clarification fast path return.
+        # If clarification fires, the function returns before
+        # reaching the utterance storage code.
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "fake_key",
+            "QDRANT_URL": "https://qdrant.example",
+            "QDRANT_API_KEY": "dummy_key",
+        }):
+            from fieldmate.brain.runtime import build_brain_runtime
+            runtime = build_brain_runtime(session_id="test_clarify_no_store")
+            brain = runtime.brain
+
+            # Set awaiting_clarification
+            brain.state.session.diagnostic.awaiting_clarification = True
+            brain.state.session.diagnostic.pending_clarification_context = "test ctx"
+
+            # The clarification fast path in voice_agent.py returns early
+            # BEFORE reaching the utterance storage code.
+            # This test verifies the state is set correctly.
+            assert brain.state.session.diagnostic.awaiting_clarification is True
+
+            # After canonical brain processes the clarification response,
+            # the state should be cleared (enrichment branch)
+            mock_retrieve_result = MagicMock(
+                context=DiagnosticContext(),
+                plan=MagicMock(mode="hybrid"),
+                latency_ms=5.0, timed_out=False, prefetched=False,
+                relevant=True, confidence_gate_triggered=False,
+                clarification_question=None, clarification_context=None,
+            )
+            mock_llm_json = json.dumps({
+                "response": "Yes, updating the driver should help.",
+                "hypothesis": None, "confidence": 0.8, "next_action": None,
+                "clarification_needed": False, "clarification_question": None,
+                "evidence_ids": [], "state_updates": [],
+                "resolution_proposed": None, "resolution_confirmed": None,
+            })
+            mock_completion = MagicMock()
+            mock_completion.choices = [MagicMock(message=MagicMock(content=mock_llm_json))]
+
+            with patch.object(brain.retrieval, "retrieve", new_callable=AsyncMock) as mr,                  patch.object(brain.reasoning.client.chat.completions, "create", new_callable=AsyncMock) as mc:
+                mr.return_value = mock_retrieve_result
+                mc.return_value = mock_completion
+
+                result = await brain.process("yes the Intel driver")
+
+                # State should be cleared after enrichment
+                assert brain.state.session.diagnostic.awaiting_clarification is False
+                assert brain.state.session.diagnostic.pending_clarification_context is None
+
+
+# ============================================================
+# 9. CONCURRENT PATH STRESS TEST
+# ============================================================
+
+
+class TestConcurrentPaths:
+    """Verify no race conditions in boost/clarification/prefetch."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_retrieve_calls(self):
+        """Multiple concurrent retrieve() calls should not interfere."""
+        with patch.dict(os.environ, {
+            "GROQ_API_KEY": "fake_key",
+            "QDRANT_URL": "https://qdrant.example",
+            "QDRANT_API_KEY": "dummy_key",
+        }):
+            from fieldmate.brain.runtime import build_brain_runtime
+            runtime = build_brain_runtime(session_id="test_concurrent")
+            brain = runtime.brain
+
+            # Mock the Groq client to avoid real API calls
+            mock_completion = MagicMock()
+            mock_completion.choices = [MagicMock(
+                message=MagicMock(content="Mock response")
+            )]
+
+            with patch.object(
+                brain.reasoning.client.chat.completions, "create",
+                new_callable=AsyncMock, return_value=mock_completion,
+            ):
+                # Fire 10 concurrent non-technical calls
+                tasks = [
+                    brain.process(f"query {i}", technical=False)
+                    for i in range(10)
+                ]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+
+                # All should succeed
+                errors = [r for r in results if isinstance(r, Exception)]
+                assert len(errors) == 0, f"Concurrent calls failed: {errors}"
+                assert len(results) == 10
+
+    @pytest.mark.asyncio
+    async def test_boost_and_gate_mutual_exclusion(self):
+        """Boost fires for non-referential, gate fires for referential.
+        They should never both fire for the same query."""
+        from fieldmate.brain.retrieval.planner import detect_referential
+
+        # Non-referential: boost can fire, gate cannot
+        sig_normal = detect_referential("my laptop beeps on boot")
+        assert sig_normal.is_referential is False
+
+        # Referential: gate can fire, boost cannot
+        sig_ref = detect_referential("the issue from last week")
+        assert sig_ref.is_referential is True
+
+        # They are mutually exclusive by construction

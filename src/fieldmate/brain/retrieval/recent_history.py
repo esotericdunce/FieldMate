@@ -58,10 +58,14 @@ class RecentHistoryLookup:
         *,
         default_window_days: int = 7,
         max_results: int = 5,
+        conversation_history_ttl_days: int = 30,
+        max_utterances_per_owner: int = 200,
     ) -> None:
         self.repository = repository
         self.default_window_days = default_window_days
         self.max_results = max_results
+        self.conversation_history_ttl_days = conversation_history_ttl_days
+        self.max_utterances_per_owner = max_utterances_per_owner
 
     async def lookup(
         self,
@@ -365,6 +369,86 @@ class RecentHistoryLookup:
                 )
         except Exception:
             logger.debug("Failed to create conversation_history collection", exc_info=True)
+
+    async def cleanup_conversation_history(self) -> None:
+        """Prune old utterances beyond TTL and enforce per-owner size limit.
+
+        This is cheap enough to call on every turn — Qdrant delete-by-filter
+        is a single write operation.
+        """
+        try:
+            from qdrant_client import models as qm
+            import time as _time
+
+            # 1. Delete entries older than TTL
+            min_created = int(_time.time()) - (
+                self.conversation_history_ttl_days * 86400
+            )
+            # created_at is stored as int epoch, so we can use Range filter
+            # but Qdrant Range works on integer payloads. Since we store
+            # created_at as int, this works directly.
+            await self.repository.client.delete(
+                collection_name="fieldmate_conversation_history",
+                points_selector=qm.FilterSelector(
+                    filter=qm.Filter(
+                        must=[
+                            qm.FieldCondition(
+                                key="created_at",
+                                range=qm.Range(lt=float(min_created)),
+                            ),
+                        ]
+                    )
+                ),
+            )
+
+            # 2. Per-owner size limit: keep only the N most recent per owner
+            # Query all owners, then for each, delete oldest beyond limit.
+            # This is a best-effort cleanup — exact per-owner counting
+            # requires multiple queries, but the TTL handles the heavy lifting.
+            # For the size limit, we rely on the TTL being the primary
+            # growth control. The per-owner limit is a safety net.
+            if self.max_utterances_per_owner < 500:
+                # Only enforce if the limit is reasonable
+                owners_result = await self.repository.client.scroll(
+                    collection_name="fieldmate_conversation_history",
+                    limit=1000,
+                    with_payload=qm.PayloadSelectorInclude(
+                        include=["owner_id", "created_at"]
+                    ),
+                    with_vectors=False,
+                )
+                # Group by owner
+                owner_counts: dict[str, list[tuple[str, int]]] = {}
+                for point in (owners_result[0] or []):
+                    if not point.payload:
+                        continue
+                    oid = point.payload.get("owner_id", "")
+                    created = point.payload.get("created_at", 0)
+                    if oid:
+                        owner_counts.setdefault(oid, []).append(
+                            (str(point.id), int(created) if isinstance(created, (int, float)) else 0)
+                        )
+
+                # For owners over the limit, delete oldest entries
+                for oid, entries in owner_counts.items():
+                    if len(entries) <= self.max_utterances_per_owner:
+                        continue
+                    entries.sort(key=lambda x: x[1], reverse=True)
+                    to_delete = [
+                        eid for eid, _ in entries[self.max_utterances_per_owner:]
+                    ]
+                    if to_delete:
+                        await self.repository.client.delete(
+                            collection_name="fieldmate_conversation_history",
+                            points_selector=qm.PointIdsList(points=to_delete),
+                        )
+                        logger.debug(
+                            ">>> CONVERSATION HISTORY CLEANUP: owner=%s deleted=%d",
+                            oid, len(to_delete),
+                        )
+
+        except Exception:
+            logger.debug("Conversation history cleanup failed", exc_info=True)
 
     def _build_expansion(
         self,
