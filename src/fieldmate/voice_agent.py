@@ -2242,7 +2242,7 @@ async def entrypoint(
 
                 parallel_router = (
                     ParallelTurnRouter(
-                        qdrant_timeout_ms=RETRIEVAL_TIMEOUT_MS,
+                        qdrant_timeout_ms=50,
                     )
                 )
 
