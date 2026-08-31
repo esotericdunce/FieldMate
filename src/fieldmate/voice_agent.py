@@ -2387,12 +2387,30 @@ async def entrypoint(
                                             exc,
                                         )
 
-                                _bg = asyncio.create_task(
-                                    brain.canonical_brain.process(
-                                        transcript,
-                                        technical=is_technical(transcript),
-                                    )
+                                logger.info(
+                                    ">>> CANONICAL BRAIN PROCESSING START"
                                 )
+
+                                async def _run_canonical() -> None:
+                                    try:
+                                        result = await brain.canonical_brain.process(
+                                            transcript,
+                                            technical=is_technical(transcript),
+                                        )
+                                        if result and result.decision:
+                                            rc = getattr(result.decision, "resolution_confirmed", None)
+                                            if rc:
+                                                logger.info(
+                                                    ">>> CANONICAL BRAIN: resolution_confirmed=%s",
+                                                    rc,
+                                                )
+                                        logger.info(">>> CANONICAL BRAIN PROCESSING DONE")
+                                    except Exception:
+                                        logger.exception(
+                                            ">>> CANONICAL BRAIN PROCESSING FAILED"
+                                        )
+
+                                _bg = asyncio.create_task(_run_canonical())
                                 background_tasks.add(_bg)
                                 _bg.add_done_callback(_log_bg_done)
                             total_elapsed = (
