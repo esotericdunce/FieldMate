@@ -164,6 +164,15 @@ class Brain:
                 generation=generation,
             )
 
+            # Process state updates even in non-technical path.
+            # This ensures resolutions and symptoms are captured
+            # regardless of the technical classifier's judgment.
+            await self._apply_state_updates(
+                decision,
+                turn=turn,
+                generation=generation,
+            )
+
             return BrainResult(
                 response=decision.response,
                 decision=decision,
@@ -686,6 +695,100 @@ class Brain:
     # =========================================================
     # CONVERSATION BOOKKEEPING
     # =========================================================
+
+    async def _apply_state_updates(
+        self,
+        decision: "DiagnosticDecision",
+        *,
+        turn: int,
+        generation: int,
+    ) -> None:
+        """Apply decision state updates and persist resolutions.
+
+        This is shared between the technical and non-technical paths
+        so that resolutions are always captured.
+        """
+        session_id = self.state.session.session_id
+
+        for update in (decision.state_updates or []):
+            event_type_str = update.get("event", "")
+            payload = update.get("payload", {})
+            try:
+                event_type = EventType(event_type_str)
+            except ValueError:
+                continue
+            self.state.apply(
+                DomainEvent(
+                    session_id=session_id,
+                    event_type=event_type,
+                    payload=payload,
+                    turn_id=turn,
+                    generation_id=generation,
+                    source="reasoning",
+                )
+            )
+
+        if decision.resolution_confirmed:
+            self.state.apply(
+                DomainEvent(
+                    session_id=session_id,
+                    event_type=EventType.RESOLUTION_CONFIRMED,
+                    payload={
+                        "resolution": decision.resolution_confirmed,
+                    },
+                    turn_id=turn,
+                    generation_id=generation,
+                    source="reasoning",
+                )
+            )
+
+            if hasattr(self.retrieval, "repository") and self.retrieval.repository:
+                equipment = self.state.session.diagnostic.equipment
+                try:
+                    res_content = (
+                        f"Confirmed resolution for {equipment.model or 'PC'}: "
+                        f"{decision.resolution_confirmed}"
+                    )
+                    memory_record = MemoryRecord(
+                        memory_type=MemoryType.RESOLUTION,
+                        content=res_content,
+                        status=MemoryStatus.VERIFIED,
+                        confidence=0.95,
+                        equipment_model=equipment.model,
+                        equipment_family=equipment.equipment_family,
+                        equipment_serial=equipment.serial_number,
+                        system=equipment.system,
+                        subsystem=equipment.subsystem,
+                        component=equipment.component,
+                        fault_codes=list(self.state.session.diagnostic.fault_codes),
+                        metadata={
+                            "owner_id": self.state.session.owner_id,
+                            "session_id": session_id,
+                            "scope": "user" if self.state.session.owner_id else "global",
+                        },
+                    )
+                    await self.retrieval.repository.upsert_memory(
+                        memory_record,
+                        wait=True,
+                    )
+                    if self.retrieval and getattr(self.retrieval, "semantic_cache", None):
+                        await self.retrieval.semantic_cache.invalidate_owner(self.state.session.owner_id)
+                except Exception:
+                    pass
+
+        if decision.resolution_proposed:
+            self.state.apply(
+                DomainEvent(
+                    session_id=session_id,
+                    event_type=EventType.RESOLUTION_PROPOSED,
+                    payload={
+                        "resolution": decision.resolution_proposed,
+                    },
+                    turn_id=turn,
+                    generation_id=generation,
+                    source="reasoning",
+                )
+            )
 
     def _record_assistant_message(
         self,
