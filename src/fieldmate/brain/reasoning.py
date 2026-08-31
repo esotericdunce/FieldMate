@@ -352,10 +352,31 @@ class ReasoningManager:
                 "resolution_proposed"
             ),
 
-            resolution_confirmed=data.get(
-                "resolution_confirmed"
+            resolution_confirmed=ReasoningManager._normalize_resolution(
+                data.get("resolution_confirmed"),
+                data.get("resolution_proposed"),
             ),
         )
+
+    @staticmethod
+    def _normalize_resolution(
+        value: Any,
+        proposed: str | None = None,
+    ) -> str | None:
+        """Normalize LLM resolution_confirmed output to a string.
+
+        LLMs sometimes return boolean true/false instead of a string.
+        We need a string for the state engine.
+        """
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            if value:
+                return proposed or "Resolution confirmed"
+            return None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
 
     @staticmethod
     def _evidence_dict(
