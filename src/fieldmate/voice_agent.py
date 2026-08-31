@@ -2306,8 +2306,58 @@ async def entrypoint(
                                     ">>> NEXT-TURN WARM STARTED"
                                 )
 
-                            if chunk:
-                                yield chunk
+                            # ------------------------------------------------
+                            # SENTENCE CHUNKING FOR TTS
+                            # ------------------------------------------------
+                            # Buffer Groq tokens until a natural phrase
+                            # boundary, then run through tts_pronounce()
+                            # and yield complete phrases to Rime.
+                            # This prevents Rime from receiving a giant
+                            # text blob and timing out mid-sentence.
+                            buffer += chunk
+
+                            while True:
+                                # Priority 1: Full sentence (. ! ? ; \n)
+                                m_sent = _SENTENCE_ENDERS.search(buffer)
+                                if m_sent and m_sent.end() >= 15:
+                                    phrase = buffer[: m_sent.end()]
+                                    buffer = buffer[m_sent.end() :]
+                                    hardened = tts_pronounce(phrase)
+                                    if hardened:
+                                        yield hardened
+                                    continue
+
+                                # Priority 2: Clause boundary (, :) if long enough
+                                m_clause = _CLAUSE_ENDERS.search(buffer)
+                                if m_clause and m_clause.end() >= 50:
+                                    phrase = buffer[: m_clause.end()]
+                                    buffer = buffer[m_clause.end() :]
+                                    hardened = tts_pronounce(phrase)
+                                    if hardened:
+                                        yield hardened
+                                    continue
+
+                                # Priority 3: Word boundary fallback for long text
+                                if len(buffer) >= 100:
+                                    last_space = buffer.rfind(" ")
+                                    if last_space != -1 and last_space >= 35:
+                                        phrase = buffer[: last_space + 1]
+                                        buffer = buffer[last_space + 1 :]
+                                    else:
+                                        phrase = buffer
+                                        buffer = ""
+                                    hardened = tts_pronounce(phrase)
+                                    if hardened:
+                                        yield hardened
+                                    continue
+
+                                break
+
+                        # Flush remaining buffer
+                        if buffer.strip():
+                            hardened = tts_pronounce(buffer)
+                            if hardened:
+                                yield hardened
 
                     except asyncio.CancelledError:
                         raise
