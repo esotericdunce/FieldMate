@@ -128,7 +128,7 @@ FLUX_EOT_TIMEOUT_MS = int(
 
 GROQ_MODEL = os.getenv(
     "GROQ_MODEL",
-    "llama-3.1-8b-instant",
+    "qwen/qwen3.8-27b",
 )
 
 GROQ_API_KEY = os.getenv(
