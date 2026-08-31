@@ -2427,7 +2427,7 @@ async def entrypoint(
                 speech_handle = (
                     session.say(
                         response_stream(),
-                        allow_interruptions=False,
+                        allow_interruptions=True,
                     )
                 )
 
