@@ -211,7 +211,7 @@ def build_brain_runtime(
 
     default_model = os.getenv(
         "GROQ_MODEL",
-        "llama-3.1-8b-instant",
+        "qwen/qwen3.8-27b",
     )
 
     reasoning = ReasoningManager(
