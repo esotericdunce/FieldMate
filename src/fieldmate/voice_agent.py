@@ -2700,7 +2700,27 @@ async def entrypoint(
         # KEEP SESSION ALIVE
         # ----------------------------------------------------
 
-        await asyncio.Event().wait()
+        # Wait until the session closes (participant disconnects
+        # or room is destroyed). asyncio.Event().wait() would block
+        # forever, keeping stale agent processes alive after refresh.
+        _session_ended = asyncio.Event()
+
+        def _on_session_closed(*_args: object) -> None:
+            _session_ended.set()
+
+        session.on("closed", _on_session_closed)
+
+        # Also watch for participant leaving
+        @ctx.room.on("participant_disconnected")
+        def _on_participant_left(participant: object) -> None:
+            logger.info(
+                ">>> PARTICIPANT LEFT: %s — shutting down agent",
+                getattr(participant, "identity", "?"),
+            )
+            _session_ended.set()
+
+        await _session_ended.wait()
+        logger.info(">>> SESSION ENDED — exiting entrypoint")
 
     finally:
 
