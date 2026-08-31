@@ -44,6 +44,12 @@ from fieldmate.brain.voice_router import (
 )
 from fieldmate.brain.pronounce import tts_pronounce
 
+# Sentence/chunk boundary patterns for TTS streaming.
+# These split Groq output into natural phrases so Rime never
+# receives a giant text blob that times out.
+_SENTENCE_ENDERS = re.compile(r"([.?!;\n]+)")
+_CLAUSE_ENDERS = re.compile(r"([.,?!;:\n]+)")
+
 # ============================================================
 # ENVIRONMENT
 # ============================================================
