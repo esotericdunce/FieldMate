@@ -291,7 +291,7 @@ class RecentHistoryLookup:
         try:
             from qdrant_client import models as qm
             import time as _time
-            point_id = str(uuid.uuid4())
+            point_id = str(uuid4())
             payload = {
                 "owner_id": owner_id,
                 "text": text.strip(),
@@ -357,9 +357,10 @@ class RecentHistoryLookup:
             from qdrant_client import models as qm
             collections = await self.repository.client.get_collections()
             names = [c.name for c in (collections.collections or [])]
-            if "fieldmate_conversation_history" not in names:
+            col_name = "fieldmate_conversation_history"
+            if col_name not in names:
                 await self.repository.client.create_collection(
-                    collection_name="fieldmate_conversation_history",
+                    collection_name=col_name,
                     vectors_config={
                         self.repository.config.dense_vector_name: qm.VectorParams(
                             size=self.repository.config.dense_vector_size,
@@ -367,6 +368,21 @@ class RecentHistoryLookup:
                         )
                     },
                 )
+
+            # Ensure payload indexes exist (safe to call even if they already exist)
+            for field_name, schema in [
+                ("owner_id", qm.PayloadSchemaType.KEYWORD),
+                ("created_at", qm.PayloadSchemaType.INTEGER),
+            ]:
+                try:
+                    await self.repository.client.create_payload_index(
+                        collection_name=col_name,
+                        field_name=field_name,
+                        field_schema=schema,
+                        wait=True,
+                    )
+                except Exception:
+                    pass  # Index already exists or not supported -- non-fatal
         except Exception:
             logger.debug("Failed to create conversation_history collection", exc_info=True)
 
